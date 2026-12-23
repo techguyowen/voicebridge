@@ -64,6 +64,9 @@ export function VoxStreamDisplay(): React.JSX.Element {
   const [unreadCount, setUnreadCount] = useState(0);
   const prevCountRef = useRef(utterances.length);
   const [copyToast, setCopyToast] = useState(false);
+  const [filterOpen, setFilterOpen] = useState(false);
+  const [filterMode, setFilterMode] = useState<"all" | "starred" | "cues">("all");
+  const [searchQuery, setSearchQuery] = useState("");
 
   useEffect(() => {
     autoScrollRef.current = autoScroll;
@@ -158,10 +161,21 @@ export function VoxStreamDisplay(): React.JSX.Element {
     }
   };
 
-  const finalUtterances = utterances.filter((u) => u.final);
-  const interimUtterance = !settings.finalOnlyMode
-    ? utterances.find((u) => !u.final && u.text.trim().length > 0)
-    : undefined;
+  const normalizedQuery = searchQuery.trim().toLowerCase();
+  const isFilterActive = filterMode !== "all" || normalizedQuery.length > 0;
+  const allFinalUtterances = utterances.filter((u) => u.final);
+  const finalUtterances = isFilterActive
+    ? allFinalUtterances.filter((u) => {
+        if (filterMode === "starred" && !u.starred) return false;
+        if (filterMode === "cues" && extractClassroomCues(u.text).length === 0) return false;
+        if (normalizedQuery && !u.text.toLowerCase().includes(normalizedQuery)) return false;
+        return true;
+      })
+    : allFinalUtterances;
+  const interimUtterance =
+    !settings.finalOnlyMode && !isFilterActive
+      ? utterances.find((u) => !u.final && u.text.trim().length > 0)
+      : undefined;
   const hasInterim = Boolean(interimUtterance && interimUtterance.text.trim().length > 0);
   const isEmpty = finalUtterances.length === 0 && !hasInterim;
 
@@ -289,10 +303,61 @@ export function VoxStreamDisplay(): React.JSX.Element {
         </div>
       )}
 
+      {!settings.zenMode && (
+        <div className="vox-filter-bar" role="region" aria-label="Find and filter captions">
+          <button
+            type="button"
+            className={`vox-ctrl-btn vox-filter-toggle ${filterOpen || isFilterActive ? "active" : ""}`}
+            onClick={() => setFilterOpen((open) => !open)}
+            aria-expanded={filterOpen}
+          >
+            ⌕ Find &amp; filter
+          </button>
+          {filterOpen && (
+            <div className="vox-filter-controls">
+              <div className="vox-filter-pills" role="group" aria-label="Caption filter">
+                <button
+                  type="button"
+                  className={`vox-filter-pill ${filterMode === "all" ? "active" : ""}`}
+                  onClick={() => setFilterMode("all")}
+                  aria-pressed={filterMode === "all"}
+                >
+                  All
+                </button>
+                <button
+                  type="button"
+                  className={`vox-filter-pill ${filterMode === "starred" ? "active" : ""}`}
+                  onClick={() => setFilterMode("starred")}
+                  aria-pressed={filterMode === "starred"}
+                >
+                  ★ Starred
+                </button>
+                <button
+                  type="button"
+                  className={`vox-filter-pill ${filterMode === "cues" ? "active" : ""}`}
+                  onClick={() => setFilterMode("cues")}
+                  aria-pressed={filterMode === "cues"}
+                >
+                  📌 Cues
+                </button>
+              </div>
+              <input
+                type="search"
+                className="vox-filter-search"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Search captions…"
+                aria-label="Search captions"
+              />
+            </div>
+          )}
+        </div>
+      )}
+
       <div className="vox-sentences-stream">
         {isEmpty && (
           <div className="empty-indicator" role="status">
-            Waiting for live speech...
+            {isFilterActive ? "No captions match your filter." : "Waiting for live speech..."}
           </div>
         )}
 

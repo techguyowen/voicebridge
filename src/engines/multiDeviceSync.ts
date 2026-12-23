@@ -1,5 +1,5 @@
 import type { SyncMessage } from "../types";
-import { decryptPayload, encryptPayload } from "./syncCrypto";
+import { decryptPayload, deriveTopicId, encryptPayload } from "./syncCrypto";
 
 function secureRandomHex(bytes: number): string {
   try {
@@ -18,6 +18,7 @@ export type SyncStatusHandler = (status: string) => void;
 export interface MultiDeviceSyncOptions {
   isHost?: boolean;
   pin?: string;
+  secret?: string;
 }
 
 let hostSyncInstance: MultiDeviceSync | null = null;
@@ -33,6 +34,7 @@ export function setHostSync(sync: MultiDeviceSync | null): void {
 export class MultiDeviceSync {
   private room: string;
   private pin: string;
+  private secret: string;
   private isHost: boolean;
 
   public getIsHost(): boolean {
@@ -54,6 +56,7 @@ export class MultiDeviceSync {
   constructor(room: string, options?: MultiDeviceSyncOptions) {
     this.room = room;
     this.pin = options?.pin || "";
+    this.secret = options?.secret?.trim() || "";
     this.isHost = options?.isHost ?? true;
     if (this.isHost) {
       hostSyncInstance = this;
@@ -63,10 +66,13 @@ export class MultiDeviceSync {
     const cleanRoom = (this.room || "").replace(/[^a-zA-Z0-9]/g, "").toLowerCase() || "default";
     const cleanPin = (this.pin || "").replace(/[^a-zA-Z0-9]/g, "").toLowerCase();
 
-    // 1. BroadcastChannel (for local tab communication / same device / offline fallback)
     if (typeof BroadcastChannel !== "undefined") {
       try {
-        const channelName = cleanPin ? `alt-room-${cleanRoom}-${cleanPin}` : `alt-room-${cleanRoom}`;
+        const channelName = this.secret
+          ? `alt-room-${this.getTopic()}`
+          : cleanPin
+            ? `alt-room-${cleanRoom}-${cleanPin}`
+            : `alt-room-${cleanRoom}`;
         this.channel = new BroadcastChannel(channelName);
         this.channel.onmessage = (event) => {
           if (this.isDestroyed) return;
@@ -85,9 +91,7 @@ export class MultiDeviceSync {
   }
 
   public getTopic(): string {
-    const cleanRoom = (this.room || "").replace(/[^a-zA-Z0-9]/g, "").toLowerCase() || "default";
-    const cleanPin = (this.pin || "").replace(/[^a-zA-Z0-9]/g, "").toLowerCase();
-    return `vb-${cleanRoom}-${cleanPin}`;
+    return deriveTopicId(this.room, this.pin, this.secret);
   }
 
   private setStatus(status: string): void {
@@ -135,7 +139,7 @@ export class MultiDeviceSync {
         try {
           const data = typeof event.data === "string" ? JSON.parse(event.data) : null;
           if (data && data.event === "message" && data.message) {
-            const decrypted = await decryptPayload(data.message, this.room, this.pin);
+            const decrypted = await decryptPayload(data.message, this.room, this.pin, this.secret);
             if (decrypted === null) return;
             const msg = JSON.parse(decrypted) as SyncMessage & { _senderId?: string };
             if (msg && msg.room === this.room && (!msg._senderId || msg._senderId !== this.clientId)) {
@@ -216,10 +220,13 @@ export class MultiDeviceSync {
   }
 
   private async publishRemote(msg: SyncMessage & { _senderId?: string }): Promise<void> {
+    const topic = this.getTopic();
+    const room = this.room;
+    const pin = this.pin;
+    const secret = this.secret;
     try {
-      const topic = this.getTopic();
       if (typeof fetch !== "undefined") {
-        const body = await encryptPayload(JSON.stringify(msg), this.room, this.pin);
+        const body = await encryptPayload(JSON.stringify(msg), room, pin, secret);
         await fetch(`https://ntfy.sh/${topic}`, {
           method: "POST",
           headers: { "Content-Type": "text/plain", "Cache": "no" },

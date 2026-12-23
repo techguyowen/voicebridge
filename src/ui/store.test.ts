@@ -13,18 +13,26 @@ import {
   clampFont,
   clear,
   clearInterimUtterances,
+  CROSSTALK_WINDOW_MS,
   disconnectAllDevices,
   dismissAlert,
   editText,
   generateRoomCode,
   generateRoomPin,
   getState,
+  loadSession,
   loadSettings,
   loadTranscript,
   muteSpeaker,
   persist,
   removeDevice,
+  SESSION_KEYS_STORAGE_KEY,
+  setApiKey,
+  setCustomVocabulary,
+  setDeepgramKey,
   setListening,
+  setSessionOnlyKeys,
+  SETTINGS_KEY,
   toggleMuteSpeaker,
   TRANSCRIPT_KEY,
   regenerateRoomSecurity,
@@ -1450,6 +1458,17 @@ describe("default theme is white-on-black", () => {
     withMockStorage(JSON.stringify({ theme: "yellow-on-black" }), () => {
       expect(loadSettings().theme).toBe("white-on-black");
     });
+    withMockStorage(JSON.stringify({ theme: "yellow-on-black", settingsVersion: 3 }), () => {
+      expect(loadSettings().theme).toBe("white-on-black");
+    });
+  });
+
+  it("loadSettings() preserves yellow-on-black when settingsVersion is 4", () => {
+    withMockStorage(JSON.stringify({ theme: "yellow-on-black", settingsVersion: 4 }), () => {
+      const loaded = loadSettings();
+      expect(loaded.theme).toBe("yellow-on-black");
+      expect(loaded.settingsVersion).toBe(4);
+    });
   });
 
   it("first speaker auto-assigned color is sky blue, not yellow", () => {
@@ -1556,5 +1575,176 @@ describe("crossTalkSpeakers", () => {
     expect(getState().crossTalkSpeakers).toHaveLength(2);
     resetStore();
     expect(getState().crossTalkSpeakers).toEqual([]);
+  });
+
+  it("auto-clears crossTalkSpeakers after CROSSTALK_WINDOW_MS", () => {
+    vi.useFakeTimers();
+    try {
+      const start = new Date("2026-01-01T00:00:00Z").getTime();
+      vi.setSystemTime(start);
+      upsertSpeaker({ id: "s1", name: "Alice" });
+      upsertSpeaker({ id: "s2", name: "Bob" });
+      addOrUpdateUtterance(utter("u1", "Hello", "s1", true));
+      addOrUpdateUtterance(utter("u2", "Hi there", "s2", true));
+      expect(getState().crossTalkSpeakers).toEqual(["Alice", "Bob"]);
+
+      vi.advanceTimersByTime(CROSSTALK_WINDOW_MS + 100);
+      expect(getState().crossTalkSpeakers).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("transient updates and utterance cap", () => {
+  it("updateAudioLevel does not write to localStorage", () => {
+    const setItem = vi.fn();
+    const mockLocalStorage = {
+      getItem: () => null,
+      setItem,
+      removeItem: () => {},
+      clear: () => {},
+      key: () => null,
+      length: 0,
+    };
+    const prevStorage = (globalThis as unknown as { localStorage?: Storage }).localStorage;
+    (globalThis as unknown as { localStorage: Storage }).localStorage = mockLocalStorage as unknown as Storage;
+    try {
+      updateAudioLevel({ left: 40, right: 15, activeSpeakerId: "s1" });
+      updateAudioLevel({ left: 80, right: 10, activeSpeakerId: "s2" });
+      expect(setItem).not.toHaveBeenCalled();
+    } finally {
+      if (prevStorage !== undefined) {
+        (globalThis as unknown as { localStorage: Storage }).localStorage = prevStorage;
+      } else {
+        delete (globalThis as unknown as { localStorage?: Storage }).localStorage;
+      }
+    }
+  });
+
+  it("caps in-memory utterances at 2000", () => {
+    for (let i = 0; i < 2005; i++) {
+      addOrUpdateUtterance(utter(`cap-${i}`, `Line ${i}`, "s1", true));
+    }
+    const all = getState().utterances;
+    expect(all).toHaveLength(2000);
+    expect(all[0]?.id).toBe("cap-5");
+    expect(all[1999]?.id).toBe("cap-2004");
+  });
+});
+
+describe("customVocabulary in addOrUpdateUtterance", () => {
+  it("applies phonetic replacements and hotword casing and matches alert words on corrected text", () => {
+    setCustomVocabulary("pie tha goras -> Pythagoras, wifi -> WiFi, Mr. Smith");
+    setAlertWords("Pythagoras");
+    addOrUpdateUtterance(utter("vocab-1", "ask mr. smith about pie tha goras and wifi", "s1", true));
+    expect(getState().utterances[0]?.text).toBe("ask Mr. Smith about Pythagoras and WiFi");
+    expect(getState().lastAlertMatch?.word).toBe("Pythagoras");
+  });
+});
+
+describe("sessionOnlyKeys", () => {
+  function createStorage(): Storage {
+    const data = new Map<string, string>();
+    return {
+      getItem: (k: string) => data.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        data.set(k, v);
+      },
+      removeItem: (k: string) => {
+        data.delete(k);
+      },
+      clear: () => {
+        data.clear();
+      },
+      key: (i: number) => Array.from(data.keys())[i] ?? null,
+      get length() {
+        return data.size;
+      },
+    };
+  }
+
+  it("strips keys from localStorage, keeps them in sessionStorage, and restores on loadSettings", () => {
+    const local = createStorage();
+    const session = createStorage();
+    const prevLocal = (globalThis as unknown as { localStorage?: Storage }).localStorage;
+    const prevSession = (globalThis as unknown as { sessionStorage?: Storage }).sessionStorage;
+    (globalThis as unknown as { localStorage: Storage }).localStorage = local;
+    (globalThis as unknown as { sessionStorage: Storage }).sessionStorage = session;
+
+    try {
+      expect(getState().settings.sessionOnlyKeys).toBe(false);
+      setApiKey("gem-secret");
+      setDeepgramKey("dg-secret");
+      expect(JSON.parse(local.getItem(SETTINGS_KEY) || "{}")).toMatchObject({
+        apiKey: "gem-secret",
+        deepgramKey: "dg-secret",
+        sessionOnlyKeys: false,
+      });
+
+      setSessionOnlyKeys(true);
+      expect(JSON.parse(local.getItem(SETTINGS_KEY) || "{}")).toMatchObject({
+        apiKey: "",
+        deepgramKey: "",
+        sessionOnlyKeys: true,
+      });
+      expect(JSON.parse(session.getItem(SESSION_KEYS_STORAGE_KEY) || "{}")).toEqual({
+        apiKey: "gem-secret",
+        deepgramKey: "dg-secret",
+      });
+
+      const reloaded = loadSettings();
+      expect(reloaded.sessionOnlyKeys).toBe(true);
+      expect(reloaded.apiKey).toBe("gem-secret");
+      expect(reloaded.deepgramKey).toBe("dg-secret");
+
+      setSessionOnlyKeys(false);
+      expect(JSON.parse(local.getItem(SETTINGS_KEY) || "{}")).toMatchObject({
+        apiKey: "gem-secret",
+        deepgramKey: "dg-secret",
+        sessionOnlyKeys: false,
+      });
+      expect(session.getItem(SESSION_KEYS_STORAGE_KEY)).toBeNull();
+    } finally {
+      if (prevLocal !== undefined) {
+        (globalThis as unknown as { localStorage: Storage }).localStorage = prevLocal;
+      } else {
+        delete (globalThis as unknown as { localStorage?: Storage }).localStorage;
+      }
+      if (prevSession !== undefined) {
+        (globalThis as unknown as { sessionStorage: Storage }).sessionStorage = prevSession;
+      } else {
+        delete (globalThis as unknown as { sessionStorage?: Storage }).sessionStorage;
+      }
+    }
+  });
+});
+
+describe("loadSession", () => {
+  it("replaces speakers and utterances with valid final copies and resets transient speaker state", () => {
+    upsertSpeaker({ id: "old1", name: "Old" });
+    upsertSpeaker({ id: "old2", name: "Old 2" });
+    addOrUpdateUtterance(utter("o1", "Old 1", "old1", true));
+    addOrUpdateUtterance(utter("o2", "Old 2", "old2", true));
+    setActiveManualSpeaker("old1");
+    muteSpeaker("old1", true);
+
+    const newSpeakers = [{ id: "t1", name: "Ms. Davis", color: "#4fc3f7", position: "across" as const }];
+    const newUtterances = [
+      utter("n1", "Open page 5.", "t1", true),
+      utter("n2", "Interim draft", "t1", false),
+    ];
+
+    loadSession(newSpeakers, newUtterances);
+    newSpeakers[0]!.name = "Mutated";
+    newUtterances[0]!.text = "Mutated";
+
+    const next = getState();
+    expect(next.speakers).toEqual([{ id: "t1", name: "Ms. Davis", color: "#4fc3f7", position: "across" }]);
+    expect(next.utterances).toEqual([utter("n1", "Open page 5.", "t1", true)]);
+    expect(next.mutedSpeakerIds).toEqual([]);
+    expect(next.activeManualSpeakerId).toBeNull();
+    expect(next.crossTalkSpeakers).toEqual([]);
+    expect(next.currentSpeakerId).toBe("t1");
   });
 });

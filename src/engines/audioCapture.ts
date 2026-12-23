@@ -100,9 +100,14 @@ export interface AudioCaptureController {
   stop(): Promise<void>;
 }
 
+export interface AudioCaptureOptions {
+  onTrackEnded?: () => void;
+}
+
 export async function startAudioCapture(
   sources: AudioSource[],
-  onChunk: AudioChunkHandler
+  onChunk: AudioChunkHandler,
+  options?: AudioCaptureOptions
 ): Promise<AudioCaptureController> {
   const audioContextClass =
     window.AudioContext ||
@@ -111,6 +116,8 @@ export async function startAudioCapture(
 
   const streams: MediaStream[] = [];
   const nodesToCleanup: Array<{ disconnect: () => void }> = [];
+  const trackCleanups: Array<() => void> = [];
+  let stopped = false;
 
   const deviceIds = Array.from(new Set(sources.map((s) => s.deviceId ?? "default")));
 
@@ -129,6 +136,13 @@ export async function startAudioCapture(
     const stream = await navigator.mediaDevices.getUserMedia({
       audio: audioConstraints,
     });
+    for (const track of stream.getAudioTracks()) {
+      const handleEnded = () => {
+        if (!stopped) options?.onTrackEnded?.();
+      };
+      track.addEventListener?.("ended", handleEnded);
+      trackCleanups.push(() => track.removeEventListener?.("ended", handleEnded));
+    }
     streams.push(stream);
     streamsByDevice.set(deviceId, stream);
   }
@@ -166,12 +180,21 @@ export async function startAudioCapture(
       onChunk(i, pcm16);
     };
 
+    const silentGain = audioCtx.createGain();
+    silentGain.gain.value = 0;
+    nodesToCleanup.push(silentGain);
+
     sourceNode.connect(processor);
-    processor.connect(audioCtx.destination);
+    processor.connect(silentGain);
+    silentGain.connect(audioCtx.destination);
   }
 
   return {
     async stop() {
+      stopped = true;
+      for (const cleanup of trackCleanups) {
+        cleanup();
+      }
       for (const node of nodesToCleanup) {
         try {
           node.disconnect();

@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { extractClassroomCues, type ClassroomCue } from "../engines/cueDetector";
 import { useStore } from "./store";
 
@@ -24,6 +24,17 @@ export function ClassroomCuesModal({ onClose }: { onClose: () => void }): React.
   const [summarizing, setSummarizing] = useState(false);
   const [summaryError, setSummaryError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent): void => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [onClose]);
 
   const finalized = useMemo(() => utterances.filter((u) => u.final), [utterances]);
 

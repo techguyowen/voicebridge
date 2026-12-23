@@ -46,11 +46,20 @@ declare global {
   }
 }
 
+function isIosDevice(): boolean {
+  if (typeof navigator === "undefined") return false;
+  return (
+    /iPad|iPhone|iPod/.test(navigator.userAgent) ||
+    (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1)
+  );
+}
+
 export interface WebSpeechEngineOptions {
   lang?: string;
   stereoVad?: boolean;
   deviceId?: string;
   noiseGate?: number;
+  onTrackEnded?: () => void;
 }
 
 export class WebSpeechEngine implements TranscriptionEngine {
@@ -61,10 +70,12 @@ export class WebSpeechEngine implements TranscriptionEngine {
   private stereoVad: boolean;
   private deviceId?: string;
   private noiseGate: number;
+  private onTrackEnded?: () => void;
 
   // AudioContext for VU meter & stereo channel detection
   private audioCtx: AudioContext | null = null;
   private mediaStream: MediaStream | null = null;
+  private trackCleanups: Array<() => void> = [];
   private meterInterval: ReturnType<typeof setInterval> | null = null;
   private currentActiveSpeakerId: SpeakerId | null = null;
   private sources: AudioSource[] = [];
@@ -101,6 +112,7 @@ export class WebSpeechEngine implements TranscriptionEngine {
     this.stereoVad = options.stereoVad ?? false;
     this.deviceId = options.deviceId;
     this.noiseGate = options.noiseGate ?? 8;
+    this.onTrackEnded = options.onTrackEnded;
   }
 
   async start(sources: AudioSource[], events: EngineEvents): Promise<void> {
@@ -284,11 +296,17 @@ export class WebSpeechEngine implements TranscriptionEngine {
   }
 
   private async startAudioMeters(): Promise<void> {
+    if (isIosDevice() && !this.stereoVad) return;
     try {
       const AudioCtxClass =
         window.AudioContext ||
         (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       if (!AudioCtxClass) return;
+
+      for (const cleanup of this.trackCleanups) {
+        cleanup();
+      }
+      this.trackCleanups = [];
 
       this.audioCtx = new AudioCtxClass();
       const constraints: MediaStreamConstraints = {
@@ -302,6 +320,15 @@ export class WebSpeechEngine implements TranscriptionEngine {
       };
 
       this.mediaStream = await navigator.mediaDevices.getUserMedia(constraints);
+      for (const track of this.mediaStream.getAudioTracks()) {
+        const handleEnded = () => {
+          if (this.isRunning) {
+            this.onTrackEnded?.();
+          }
+        };
+        track.addEventListener?.("ended", handleEnded);
+        this.trackCleanups.push(() => track.removeEventListener?.("ended", handleEnded));
+      }
       const sourceNode = this.audioCtx.createMediaStreamSource(this.mediaStream);
 
       // Stereo splitter for VU and DJI channel separation
@@ -425,6 +452,11 @@ export class WebSpeechEngine implements TranscriptionEngine {
       clearInterval(this.meterInterval);
       this.meterInterval = null;
     }
+
+    for (const cleanup of this.trackCleanups) {
+      cleanup();
+    }
+    this.trackCleanups = [];
 
     if (this.mediaStream) {
       this.mediaStream.getTracks().forEach((track) => track.stop());

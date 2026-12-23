@@ -5,6 +5,8 @@ export interface DeepgramEngineOptions {
   apiKey: string;
   model?: string;
   language?: string;
+  keywords?: string[];
+  onTrackEnded?: () => void;
 }
 
 interface DeepgramWord {
@@ -30,14 +32,20 @@ interface DeepgramMessage {
 }
 
 export class DeepgramEngine implements TranscriptionEngine {
+  private static readonly MAX_RECONNECT_ATTEMPTS = 5;
+
   private readonly apiKey: string;
   private readonly model: string;
   private readonly language: string;
+  private readonly keywords: string[];
+  private readonly onTrackEnded?: () => void;
 
   private ws: WebSocket | null = null;
   private captureController: AudioCaptureController | null = null;
   private events: EngineEvents | null = null;
   private isRunning = false;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private reconnectAttempts = 0;
 
   private currentTurnId = `dg-${Date.now()}`;
   private turnCounter = 0;
@@ -47,10 +55,13 @@ export class DeepgramEngine implements TranscriptionEngine {
     this.apiKey = options.apiKey;
     this.model = options.model ?? "nova-3";
     this.language = options.language ?? "en-US";
+    this.keywords = options.keywords ?? [];
+    this.onTrackEnded = options.onTrackEnded;
   }
 
   async start(sources: AudioSource[], events: EngineEvents): Promise<void> {
     this.isRunning = true;
+    this.reconnectAttempts = 0;
     this.events = events;
     this.sessionStartedAt = Date.now();
     this.currentTurnId = `dg-${Date.now()}`;
@@ -61,11 +72,14 @@ export class DeepgramEngine implements TranscriptionEngine {
       await this.connectWebSocket();
       events.onStatus({ state: "listening" });
 
-      this.captureController = await startAudioCapture(sources, (_sourceIndex, pcm) => {
-        if (!this.isRunning || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
-        // Deepgram accepts raw binary Int16Array PCM buffer
-        this.ws.send(pcm.buffer);
-      });
+      this.captureController = await startAudioCapture(
+        sources,
+        (_sourceIndex, pcm) => {
+          if (!this.isRunning || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+          this.ws.send(pcm.buffer);
+        },
+        { onTrackEnded: this.onTrackEnded }
+      );
     } catch (err) {
       await this.stop();
       events.onStatus({
@@ -91,6 +105,14 @@ export class DeepgramEngine implements TranscriptionEngine {
         token: this.apiKey.trim(),
       });
 
+      const validKeywords = this.keywords
+        .map((kw) => kw.trim())
+        .filter((kw) => kw.length > 0 && /^[A-Za-z0-9 -]+$/.test(kw))
+        .slice(0, 20);
+      for (const kw of validKeywords) {
+        params.append("keywords", kw);
+      }
+
       const url = `wss://api.deepgram.com/v1/listen?${params.toString()}`;
       const ws = new WebSocket(url);
       this.ws = ws;
@@ -99,6 +121,7 @@ export class DeepgramEngine implements TranscriptionEngine {
 
       ws.onopen = () => {
         hasOpened = true;
+        this.reconnectAttempts = 0;
         resolve();
       };
 
@@ -122,14 +145,26 @@ export class DeepgramEngine implements TranscriptionEngine {
       };
 
       ws.onclose = () => {
-        if (this.isRunning) {
-          this.events?.onStatus({ state: "reconnecting" });
-          setTimeout(() => {
-            if (this.isRunning) {
-              this.connectWebSocket().catch(() => {});
-            }
-          }, 1500);
+        if (!this.isRunning) return;
+        if (this.reconnectAttempts >= DeepgramEngine.MAX_RECONNECT_ATTEMPTS) {
+          this.events?.onStatus({
+            state: "error",
+            message: "Deepgram connection lost after maximum reconnect attempts.",
+          });
+          return;
         }
+        const delay = Math.min(1000 * Math.pow(2, this.reconnectAttempts), 10000);
+        this.reconnectAttempts += 1;
+        this.events?.onStatus({ state: "reconnecting" });
+        if (this.reconnectTimer !== null) {
+          clearTimeout(this.reconnectTimer);
+        }
+        this.reconnectTimer = setTimeout(() => {
+          this.reconnectTimer = null;
+          if (this.isRunning) {
+            this.connectWebSocket().catch(() => {});
+          }
+        }, delay);
       };
     });
   }
@@ -207,6 +242,11 @@ export class DeepgramEngine implements TranscriptionEngine {
 
   async stop(): Promise<void> {
     this.isRunning = false;
+
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
 
     if (this.captureController) {
       try {

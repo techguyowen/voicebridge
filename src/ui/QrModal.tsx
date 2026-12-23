@@ -11,8 +11,28 @@ import {
 export function QrModal({ onClose }: { onClose: () => void }): React.JSX.Element {
   const { settings, speakers, mutedSpeakerIds } = useStore();
   const [qrUrl, setQrUrl] = useState<string>("");
+  const [copied, setCopied] = useState(false);
 
-  const joinUrl = `${window.location.origin}${window.location.pathname}#role=mic&room=${encodeURIComponent(settings.roomCode)}&pin=${encodeURIComponent(settings.roomPin)}`;
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent): void => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [onClose]);
+
+  const joinUrl = `${window.location.origin}${window.location.pathname}#role=mic&room=${encodeURIComponent(settings.roomCode)}&pin=${encodeURIComponent(settings.roomPin)}&k=${encodeURIComponent(settings.roomSecret)}`;
+
+  const handleCopyInvite = async () => {
+    try {
+      await navigator.clipboard.writeText(joinUrl);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2000);
+    } catch {}
+  };
 
   useEffect(() => {
     async function makeQr() {
@@ -79,8 +99,23 @@ export function QrModal({ onClose }: { onClose: () => void }): React.JSX.Element
           </button>
         </div>
 
-        <div style={{ wordBreak: "break-all", fontSize: "16px", color: "var(--muted)", margin: "12px 0" }}>
-          Link: <a href={joinUrl} target="_blank" rel="noreferrer" style={{ color: "var(--fg)" }}>{joinUrl}</a>
+        <div style={{ display: "flex", justifyContent: "center", gap: "10px", flexWrap: "wrap", margin: "12px 0" }}>
+          <button
+            type="button"
+            className="secondary-btn"
+            onClick={() => void handleCopyInvite()}
+            style={{ fontSize: "16px", padding: "8px 16px" }}
+          >
+            {copied ? "✓ Invite Link Copied" : "📋 Copy Invite Link"}
+          </button>
+          <a
+            href={joinUrl}
+            target="_blank"
+            rel="noreferrer"
+            style={{ color: "var(--fg)", fontSize: "16px", alignSelf: "center", textDecoration: "underline" }}
+          >
+            Open Invite Link
+          </a>
         </div>
 
         {/* Connected Devices Section */}

@@ -22,6 +22,7 @@ export interface Utterance {
 export interface SyncMessage {
   type: "utterance" | "join" | "leave" | "status" | "kick" | "mute" | "unmute" | "signal";
   room: string;
+  senderId?: string;
   senderName: string;
   senderColor?: string;
   senderPosition?: SeatingPosition;

@@ -1,7 +1,6 @@
-import { useEffect } from "react";
+import { useState } from "react";
 import type { Speaker } from "../types";
 import {
-  getState,
   removeDevice,
   renameSpeaker,
   resetToAutoSpeaker,
@@ -41,46 +40,27 @@ export function TableRadar({ onOpenQr }: TableRadarProps = {}): React.JSX.Elemen
     mutedSpeakerIds,
   } = useStore();
 
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent): void => {
-      const handledEvent = e as KeyboardEvent & { __vbHandled?: boolean };
-      if (handledEvent.__vbHandled) return;
-      const target = e.target as HTMLElement | null;
-      const tag = target?.tagName ?? "";
-      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target?.isContentEditable) return;
-      if (e.metaKey || e.ctrlKey || e.altKey) return;
-      const state = getState();
-      if (state.settings.mode !== "table" || !state.settings.showTableRadar) return;
-      if (e.key >= "1" && e.key <= "9") {
-        const idx = Number(e.key) - 1;
-        const speaker = state.speakers[idx];
-        if (!speaker) return;
-        handledEvent.__vbHandled = true;
-        if (state.activeManualSpeakerId === speaker.id) {
-          if (typeof navigator !== "undefined" && "vibrate" in navigator) {
-            try {
-              navigator.vibrate(40);
-            } catch {}
-          }
-          resetToAutoSpeaker();
-        } else {
-          setActiveSpeaker(speaker.id);
-        }
-      } else if (e.key === "0") {
-        handledEvent.__vbHandled = true;
-        if (typeof navigator !== "undefined" && "vibrate" in navigator) {
-          try {
-            navigator.vibrate(40);
-          } catch {}
-        }
-        resetToAutoSpeaker();
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
+  const [renamingId, setRenamingId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState("");
 
   if (settings.mode !== "table" || !settings.showTableRadar) return null;
+
+  const startRename = (speaker: Speaker): void => {
+    setRenamingId(speaker.id);
+    setRenameDraft(speaker.name);
+  };
+
+  const cancelRename = (): void => {
+    setRenamingId(null);
+    setRenameDraft("");
+  };
+
+  const commitRename = (speakerId: string): void => {
+    const trimmed = renameDraft.trim();
+    if (trimmed) renameSpeaker(speakerId, trimmed);
+    setRenamingId(null);
+    setRenameDraft("");
+  };
 
   if (speakers.length === 0) {
     return (
@@ -165,6 +145,52 @@ export function TableRadar({ onOpenQr }: TableRadarProps = {}): React.JSX.Elemen
               (lastSpeechTimestamp > 0 && Date.now() - lastSpeechTimestamp < 2500));
           const isCurrent = !isLocked && isSpeaking && currentSpeakerId === speaker.id;
           const arrow = arrowForSpeaker(speaker);
+          if (renamingId === speaker.id) {
+            return (
+              <form
+                key={speaker.id}
+                className="radar-pill radar-rename-pill"
+                style={{ ["--pill-color" as string]: speaker.color }}
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  commitRename(speaker.id);
+                }}
+                onClick={(e) => e.stopPropagation()}
+              >
+                <span className="radar-dot" style={{ backgroundColor: speaker.color }} aria-hidden="true" />
+                <input
+                  type="text"
+                  className="radar-rename-input"
+                  value={renameDraft}
+                  onChange={(e) => setRenameDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Escape") {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      cancelRename();
+                    }
+                  }}
+                  aria-label={`Rename ${speaker.name}`}
+                  autoFocus
+                />
+                <button
+                  type="submit"
+                  className="radar-action-btn radar-rename-btn"
+                  aria-label={`Save name for ${speaker.name}`}
+                >
+                  Save
+                </button>
+                <button
+                  type="button"
+                  className="radar-action-btn radar-rename-btn"
+                  onClick={cancelRename}
+                  aria-label="Cancel rename"
+                >
+                  Cancel
+                </button>
+              </form>
+            );
+          }
           return (
             <div
               key={speaker.id}
@@ -181,10 +207,7 @@ export function TableRadar({ onOpenQr }: TableRadarProps = {}): React.JSX.Elemen
                 borderRadius: "999px",
               }}
               onClick={() => handleSpeakerClick(speaker)}
-              onDoubleClick={() => {
-                const next = window.prompt(`Rename "${speaker.name}" to:`, speaker.name);
-                if (next && next.trim()) renameSpeaker(speaker.id, next.trim());
-              }}
+              onDoubleClick={() => startRename(speaker)}
               onKeyDown={(e) => {
                 if (e.key === "Enter" || e.key === " ") {
                   e.preventDefault();
@@ -202,7 +225,11 @@ export function TableRadar({ onOpenQr }: TableRadarProps = {}): React.JSX.Elemen
               <span className="radar-dot" style={{ backgroundColor: speaker.color }} aria-hidden="true" />
               {arrow ? <span aria-hidden="true">{arrow} </span> : null}
               {isMuted ? "🔇 " : isLocked ? "🔒 " : ""}{speaker.name}
-              <span className="radar-pill-actions" style={{ display: "inline-flex", gap: "4px", marginLeft: "4px" }}>
+              <span
+                className="radar-pill-actions"
+                style={{ display: "inline-flex", gap: "4px", marginLeft: "4px" }}
+                onDoubleClick={(e) => e.stopPropagation()}
+              >
                 <button
                   type="button"
                   className="radar-action-btn mute-btn"
@@ -230,6 +257,7 @@ export function TableRadar({ onOpenQr }: TableRadarProps = {}): React.JSX.Elemen
                   className="radar-action-btn remove-btn"
                   onClick={(e) => {
                     e.stopPropagation();
+                    if (renamingId === speaker.id) cancelRename();
                     removeDevice(speaker.id);
                   }}
                   title={`Disconnect / remove ${speaker.name}`}

@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import type { AudioSource, TranscriptionEngine } from "./types";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { AudioSource, SeatingPosition, TranscriptionEngine } from "./types";
 import { AudioDiagnostics } from "./ui/AudioDiagnostics";
 import { ClassroomCuesModal } from "./ui/ClassroomCuesModal";
 import { Controls } from "./ui/Controls";
@@ -24,7 +24,7 @@ import {
   clearInterimUtterances,
   getState,
   relabel,
-  setActiveManualSpeaker,
+  resetToAutoSpeaker,
   setActiveSpeaker,
   setFontPx,
   setListening,
@@ -149,6 +149,7 @@ export default function App(): React.JSX.Element {
       try {
         const devices = await navigator.mediaDevices.enumerateDevices();
         const selectedId = getState().settings.deviceId;
+        if (selectedId === "disabled") return;
         const audioInputs = devices.filter((d) => d.kind === "audioinput");
         if (selectedId) {
           if (!audioInputs.some((d) => d.deviceId === selectedId)) {
@@ -171,32 +172,9 @@ export default function App(): React.JSX.Element {
       if (prevOnDeviceChange) prevOnDeviceChange.call(navigator.mediaDevices, ev);
     };
 
-    let restoreGUM: (() => void) | undefined;
-    if (navigator.mediaDevices.getUserMedia) {
-      const origGetUserMedia = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
-      navigator.mediaDevices.getUserMedia = async (constraints) => {
-        const stream = await origGetUserMedia(constraints);
-        stream.getAudioTracks().forEach((track) => {
-          track.addEventListener("ended", () => {
-            setRogerDisconnected(true);
-          });
-          const origOnEnded = track.onended;
-          track.onended = (ev) => {
-            setRogerDisconnected(true);
-            if (origOnEnded) origOnEnded.call(track, ev);
-          };
-        });
-        return stream;
-      };
-      restoreGUM = () => {
-        navigator.mediaDevices.getUserMedia = origGetUserMedia;
-      };
-    }
-
     return () => {
       navigator.mediaDevices.removeEventListener?.("devicechange", onDeviceChange);
       navigator.mediaDevices.ondevicechange = prevOnDeviceChange;
-      if (restoreGUM) restoreGUM();
     };
   }, []);
 
@@ -227,19 +205,32 @@ export default function App(): React.JSX.Element {
   // Multi-device sync: receive speech from family phones joined at table
   useEffect(() => {
     if (isPhoneTransmitter) return;
-    const sync = new MultiDeviceSync(settings.roomCode, { isHost: true, pin: settings.roomPin });
+    const sync = new MultiDeviceSync(settings.roomCode, {
+      isHost: true,
+      pin: settings.roomPin,
+      secret: settings.roomSecret,
+    });
+    const validPositions: SeatingPosition[] = ["left", "across", "right", "near", "none"];
     const unbind = sync.onMessage((msg) => {
-      // Check: If msg.pin !== settings.roomPin, ignore/drop the packet.
       const hostPin = (settings.roomPin || "").trim().toLowerCase();
       const msgPin = (msg.pin || "").trim().toLowerCase();
       if (hostPin && msgPin !== hostPin) return;
 
       const rawName = typeof msg.senderName === "string" ? msg.senderName.trim().slice(0, 40) : "";
       const speakerName = rawName || "Family Member";
-      const speakerId = msg.utterance?.speakerId || (rawName ? rawName.toLowerCase().replace(/\s+/g, "_") : "family_member");
+      const sanitizedSenderId = typeof msg.senderId === "string"
+        ? msg.senderId.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 48)
+        : "";
+      const speakerId =
+        sanitizedSenderId ||
+        msg.utterance?.speakerId ||
+        (rawName ? rawName.toLowerCase().replace(/\s+/g, "_") : "family_member");
       const senderColor = typeof msg.senderColor === "string" && /^#[0-9a-fA-F]{6}$/.test(msg.senderColor)
         ? msg.senderColor
         : "#4fc3f7";
+      const senderPosition: SeatingPosition = validPositions.includes(msg.senderPosition as SeatingPosition)
+        ? (msg.senderPosition as SeatingPosition)
+        : "none";
 
       if (msg.type === "join" || msg.type === "utterance") {
         if (getState().speakers.length >= 20 && !getState().speakers.some((s) => s.id === speakerId)) {
@@ -249,14 +240,14 @@ export default function App(): React.JSX.Element {
           id: speakerId,
           name: speakerName,
           color: senderColor,
-          position: msg.senderPosition || "none",
+          position: senderPosition,
         });
       }
 
       if (msg.type === "utterance" && msg.utterance) {
         if (typeof msg.utterance.text !== "string") return;
         const text = msg.utterance.text.slice(0, 1000);
-        const uSpeakerId = msg.utterance.speakerId || speakerId;
+        const uSpeakerId = sanitizedSenderId || msg.utterance.speakerId || speakerId;
         if (getState().mutedSpeakerIds.includes(uSpeakerId)) {
           return;
         }
@@ -271,7 +262,7 @@ export default function App(): React.JSX.Element {
       unbind();
       sync.destroy();
     };
-  }, [settings.roomCode, settings.roomPin, isPhoneTransmitter]);
+  }, [settings.roomCode, settings.roomPin, settings.roomSecret, isPhoneTransmitter]);
 
   // Apply theme, font, weight, spacing, and custom colors to root document
   useEffect(() => {
@@ -311,7 +302,9 @@ export default function App(): React.JSX.Element {
     setStatus({ state: "connecting" });
 
     try {
-      const engine = await createEngine(currentSettings);
+      const engine = await createEngine(currentSettings, {
+        onTrackEnded: () => setRogerDisconnected(true),
+      });
       engineRef.current = engine;
 
       const sources: AudioSource[] = currentSettings.stereoMode
@@ -429,16 +422,21 @@ export default function App(): React.JSX.Element {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent): void => {
-      const handledEvent = e as KeyboardEvent & { __vbHandled?: boolean };
-      if (handledEvent.__vbHandled) return;
       const target = e.target as HTMLElement | null;
       const tag = target?.tagName ?? "";
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target?.isContentEditable) return;
       if (e.metaKey || e.ctrlKey || e.altKey) return;
 
       if (e.key === " " || e.code === "Space") {
+        if (
+          tag === "BUTTON" ||
+          tag === "A" ||
+          target?.getAttribute("role") === "button" ||
+          target?.closest("button, a, [role='button']")
+        ) {
+          return;
+        }
         e.preventDefault();
-        handledEvent.__vbHandled = true;
         if (getState().listening) void stop();
         else void start();
         return;
@@ -470,29 +468,44 @@ export default function App(): React.JSX.Element {
         const idx = Number(e.key) - 1;
         const speaker = getState().speakers[idx];
         if (!speaker) return;
-        handledEvent.__vbHandled = true;
         e.preventDefault();
-        if (getState().activeManualSpeakerId === speaker.id) setActiveManualSpeaker(null);
-        else setActiveSpeaker(speaker.id);
+        if (getState().activeManualSpeakerId === speaker.id) {
+          if (typeof navigator !== "undefined" && "vibrate" in navigator) {
+            try {
+              navigator.vibrate(40);
+            } catch {}
+          }
+          resetToAutoSpeaker();
+        } else {
+          setActiveSpeaker(speaker.id);
+        }
         return;
       }
       if (e.key === "0") {
-        handledEvent.__vbHandled = true;
         e.preventDefault();
-        setActiveManualSpeaker(null);
+        if (typeof navigator !== "undefined" && "vibrate" in navigator) {
+          try {
+            navigator.vibrate(40);
+          } catch {}
+        }
+        resetToAutoSpeaker();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [start, stop]);
 
+  const cueCount = useMemo(
+    () =>
+      utterances
+        .filter((u) => u.final)
+        .reduce((n, u) => n + extractClassroomCues(u.text).length, 0),
+    [utterances]
+  );
+
   if (isPhoneTransmitter) {
     return <PhoneTransmitter />;
   }
-
-  const cueCount = utterances
-    .filter((u) => u.final)
-    .reduce((n, u) => n + extractClassroomCues(u.text).length, 0);
 
   const latest = utterances[utterances.length - 1];
   const activeSpeaker =
@@ -509,12 +522,34 @@ export default function App(): React.JSX.Element {
     : status.state === "error" ? "dot-error"
     : "dot-connecting";
 
-  // Flash style classes
   const flashClass = flashActive
     ? settings.flashMode === "screen"
       ? `speaker-flash-screen ${settings.flashIntensity}`
-      : `speaker-flash-glow ${settings.flashIntensity}`
+      : settings.flashMode === "border"
+        ? `speaker-flash-glow ${settings.flashIntensity}`
+        : ""
     : "";
+
+  const flashBanner =
+    flashActive && settings.flashMode === "banner" ? (
+      <div className={`speaker-flash-banner ${settings.flashIntensity}`} role="status" aria-live="polite">
+        {activeSpeaker ? (
+          <>
+            <span
+              className="speaker-flash-banner-dot"
+              style={{ backgroundColor: activeSpeaker.color }}
+              aria-hidden="true"
+            />
+            <span>
+              {arrowForSpeaker(activeSpeaker) ? `${arrowForSpeaker(activeSpeaker)} ` : ""}
+              {activeSpeaker.name}
+            </span>
+          </>
+        ) : (
+          <span>Speaker changed</span>
+        )}
+      </div>
+    ) : null;
 
   const mainContent =
     settings.mode === "diagnostics" ? (
@@ -530,10 +565,11 @@ export default function App(): React.JSX.Element {
     return (
       <div className={`app zen-mode-active ${flashClass}`}>
         <GazeHud />
+        {flashBanner}
         <div className="visually-hidden" aria-live="polite" role="status">
           {liveMessage}
         </div>
-        {alertToastVisible && lastAlertMatch && (
+        {settings.showKeywordAlerts !== false && alertToastVisible && lastAlertMatch && (
           <div className="keyword-alert-toast" role="alert">
             <span className="alert-icon">🔔</span>
             <span><strong>Keyword Alert:</strong> Teacher mentioned <em>"{lastAlertMatch.word}"</em></span>
@@ -573,6 +609,7 @@ export default function App(): React.JSX.Element {
   return (
     <div className={`app ${flashClass}`}>
       <GazeHud />
+      {flashBanner}
       <div className="visually-hidden" aria-live="polite" role="status">
         {liveMessage}
       </div>

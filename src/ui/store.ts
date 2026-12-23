@@ -1,6 +1,7 @@
 import { useSyncExternalStore } from "react";
 import type { AudioLevel, EngineStatus, SeatingPosition, Speaker, SpeakerId, Utterance } from "../types";
 import { getHostSync } from "../engines/multiDeviceSync";
+import { applyVocabulary } from "../engines/textPostProcessor";
 
 export type Theme = "yellow-on-black" | "white-on-black" | "black-on-white" | "cyan-on-black" | "amber-on-dark" | "custom";
 export type Mode = "table" | "classroom" | "solo" | "diagnostics";
@@ -21,11 +22,13 @@ export interface CustomColors {
 }
 
 export interface Settings {
+  settingsVersion?: number;
   theme: Theme;
   fontPx: number;
   mode: Mode;
   apiKey: string;
   deepgramKey: string;
+  sessionOnlyKeys: boolean;
   engineChoice: EngineChoice;
   stereoMode: boolean; // DJI Mic dual channel L/R split
   deviceId: string;
@@ -44,6 +47,7 @@ export interface Settings {
   zenMode: boolean; // Fullscreen distraction-free dining mode
   roomCode: string;
   roomPin: string;
+  roomSecret: string;
   customColors?: CustomColors;
   alertWords: string; // comma-separated words/names to watch for
   showTableRadar: boolean;
@@ -85,13 +89,12 @@ export interface StoreState {
 
 /** Window during which a null-speaker utterance inherits the held turn. */
 export const SPEAKER_HOLD_WINDOW_MS = 7000;
-/** Silence longer than this allows a fresh turn, but we still stay on the held speaker. */
-export const SPEAKER_SILENCE_RESET_MS = 10_000;
 /** Tapping a speaker relabels the latest utterance when it is this recent. */
 export const RECENT_RELABEL_MS = 15_000;
 
 export const SETTINGS_KEY = "alt.settings.v3";
 export const TRANSCRIPT_KEY = "alt.transcript.v3";
+export const SESSION_KEYS_STORAGE_KEY = "alt.sessionKeys.v1";
 const PALETTE = ["#4fc3f7", "#a5d6a7", "#ce93d8", "#f48fb1", "#ffcc80", "#00f0ff", "#ffd400", "#ff7043"];
 
 export const DEFAULT_SPEAKERS: Speaker[] = [];
@@ -123,12 +126,36 @@ export function generateRoomPin(): string {
   return Math.floor(1000 + Math.random() * 9000).toString();
 }
 
+export function generateRoomSecret(): string {
+  const bytes = new Uint8Array(16);
+  try {
+    if (typeof globalThis.crypto?.getRandomValues === "function") {
+      globalThis.crypto.getRandomValues(bytes);
+    } else {
+      for (let i = 0; i < bytes.length; i++) {
+        bytes[i] = Math.floor(Math.random() * 256);
+      }
+    }
+  } catch {
+    for (let i = 0; i < bytes.length; i++) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  let binary = "";
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i] as number);
+  }
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
 const DEFAULT_SETTINGS: Settings = {
+  settingsVersion: 4,
   theme: "white-on-black",
   fontPx: 40,
   mode: "table",
   apiKey: "",
   deepgramKey: "",
+  sessionOnlyKeys: false,
   engineChoice: "auto",
   stereoMode: false,
   deviceId: "",
@@ -147,6 +174,7 @@ const DEFAULT_SETTINGS: Settings = {
   zenMode: false,
   roomCode: generateRoomCode(),
   roomPin: generateRoomPin(),
+  roomSecret: generateRoomSecret(),
   alertWords: "",
   showTableRadar: true,
   showSpeakerLabels: true,
@@ -198,20 +226,57 @@ export function writeJSON(key: string, value: unknown): void {
   }
 }
 
+function readSessionKeys(): { apiKey: string; deepgramKey: string } {
+  try {
+    const storage = globalThis.sessionStorage;
+    if (!storage) return { apiKey: "", deepgramKey: "" };
+    const raw = storage.getItem(SESSION_KEYS_STORAGE_KEY);
+    if (!raw) return { apiKey: "", deepgramKey: "" };
+    const parsed = JSON.parse(raw) as Partial<{ apiKey: unknown; deepgramKey: unknown }>;
+    return {
+      apiKey: typeof parsed.apiKey === "string" ? parsed.apiKey : "",
+      deepgramKey: typeof parsed.deepgramKey === "string" ? parsed.deepgramKey : "",
+    };
+  } catch {
+    return { apiKey: "", deepgramKey: "" };
+  }
+}
+
+function writeSessionKeys(keys: { apiKey: string; deepgramKey: string }): void {
+  try {
+    const storage = globalThis.sessionStorage;
+    if (!storage) return;
+    storage.setItem(SESSION_KEYS_STORAGE_KEY, JSON.stringify(keys));
+  } catch {}
+}
+
+function clearSessionKeys(): void {
+  try {
+    const storage = globalThis.sessionStorage;
+    if (!storage) return;
+    storage.removeItem(SESSION_KEYS_STORAGE_KEY);
+  } catch {}
+}
+
 export function loadSettings(): Settings {
   const raw = readJSON(SETTINGS_KEY) as Partial<Settings> | undefined;
   if (!raw || typeof raw !== "object") return { ...DEFAULT_SETTINGS };
 
   const validThemes: Theme[] = ["yellow-on-black", "white-on-black", "black-on-white", "cyan-on-black", "amber-on-dark", "custom"];
   const storedTheme = validThemes.includes(raw.theme as Theme) ? (raw.theme as Theme) : "white-on-black";
-  const theme = storedTheme === "yellow-on-black" ? "white-on-black" : storedTheme;
+  const shouldMigrateYellow = raw.settingsVersion === undefined || raw.settingsVersion < 4;
+  const theme = shouldMigrateYellow && storedTheme === "yellow-on-black" ? "white-on-black" : storedTheme;
+  const sessionOnlyKeys = Boolean(raw.sessionOnlyKeys);
+  const sessionKeys = sessionOnlyKeys ? readSessionKeys() : null;
 
   const s: Settings = {
+    settingsVersion: 4,
     theme,
     fontPx: typeof raw.fontPx === "number" ? clampFont(raw.fontPx) : DEFAULT_SETTINGS.fontPx,
     mode: raw.mode === "table" || raw.mode === "classroom" || raw.mode === "solo" || raw.mode === "diagnostics" ? raw.mode : "table",
-    apiKey: typeof raw.apiKey === "string" ? raw.apiKey : "",
-    deepgramKey: typeof raw.deepgramKey === "string" ? raw.deepgramKey : "",
+    apiKey: sessionKeys ? sessionKeys.apiKey : typeof raw.apiKey === "string" ? raw.apiKey : "",
+    deepgramKey: sessionKeys ? sessionKeys.deepgramKey : typeof raw.deepgramKey === "string" ? raw.deepgramKey : "",
+    sessionOnlyKeys,
     engineChoice: raw.engineChoice === "gemini" || raw.engineChoice === "deepgram" || raw.engineChoice === "web-speech" ? raw.engineChoice : "auto",
     stereoMode: Boolean(raw.stereoMode),
     deviceId: typeof raw.deviceId === "string" ? raw.deviceId : "",
@@ -236,6 +301,10 @@ export function loadSettings(): Settings {
       typeof raw.roomPin === "string" && /^\d{4}$/.test(raw.roomPin)
         ? raw.roomPin
         : generateRoomPin(),
+    roomSecret:
+      typeof raw.roomSecret === "string" && /^[A-Za-z0-9_-]{16,64}$/.test(raw.roomSecret)
+        ? raw.roomSecret
+        : generateRoomSecret(),
     customColors: raw.customColors,
     alertWords: typeof raw.alertWords === "string" ? raw.alertWords : "",
     showTableRadar: raw.showTableRadar !== undefined ? Boolean(raw.showTableRadar) : true,
@@ -325,6 +394,26 @@ let state: StoreState = {
 const speakerActivity = new Map<SpeakerId, number>();
 
 export const CROSSTALK_WINDOW_MS = 2000;
+const MAX_UTTERANCES = 2000;
+let crossTalkTimer: ReturnType<typeof setTimeout> | null = null;
+
+function clearCrossTalkTimer(): void {
+  if (crossTalkTimer !== null) {
+    clearTimeout(crossTalkTimer);
+    crossTalkTimer = null;
+  }
+}
+
+function scheduleCrossTalkClear(): void {
+  clearCrossTalkTimer();
+  crossTalkTimer = setTimeout(() => {
+    crossTalkTimer = null;
+    updateTransient((curr) => ({
+      ...curr,
+      crossTalkSpeakers: updateCrossTalk(curr.speakers, null),
+    }));
+  }, CROSSTALK_WINDOW_MS + 100);
+}
 
 function updateCrossTalk(speakers: Speaker[], speakerId: SpeakerId | null): string[] {
   const now = Date.now();
@@ -348,13 +437,24 @@ function updateCrossTalk(speakers: Speaker[], speakerId: SpeakerId | null): stri
 const listeners = new Set<() => void>();
 
 export function persist(): void {
-  writeJSON(SETTINGS_KEY, state.settings);
+  if (state.settings.sessionOnlyKeys) {
+    writeJSON(SETTINGS_KEY, { ...state.settings, apiKey: "", deepgramKey: "" });
+    writeSessionKeys({ apiKey: state.settings.apiKey, deepgramKey: state.settings.deepgramKey });
+  } else {
+    writeJSON(SETTINGS_KEY, state.settings);
+    clearSessionKeys();
+  }
   writeJSON(TRANSCRIPT_KEY, { speakers: state.speakers, utterances: state.utterances.filter((u) => u.final) });
 }
 
 function update(fn: (s: StoreState) => StoreState): void {
   state = fn(state);
   persist();
+  listeners.forEach((l) => l());
+}
+
+function updateTransient(fn: (s: StoreState) => StoreState): void {
+  state = fn(state);
   listeners.forEach((l) => l());
 }
 
@@ -417,73 +517,95 @@ function resolveHeldSpeaker(s: StoreState): SpeakerId | null {
 }
 
 export function addOrUpdateUtterance(u: Utterance): void {
-  update((s) => {
-    const assignedSpeakerId: SpeakerId | null =
-      u.speakerId === null ? resolveHeldSpeaker(s) : u.speakerId;
-    const effective: Utterance = { ...u, speakerId: assignedSpeakerId };
-    if (effective.speakerId && s.mutedSpeakerIds.includes(effective.speakerId)) {
-      return s;
-    }
-    const speakers = effective.speakerId ? ensureSpeaker(s.speakers, effective.speakerId) : s.speakers;
-    // Advance the conversational turn.
-    const currentSpeakerId = effective.speakerId ?? s.currentSpeakerId;
-    const lastSpeechTimestamp = Date.now();
-    const crossTalkSpeakers = updateCrossTalk(speakers, effective.speakerId);
-    const found = s.utterances.some((x) => x.id === effective.id);
-    const existing = found ? s.utterances.find((x) => x.id === effective.id) : undefined;
-    const merged: Utterance = existing?.starred !== undefined ? { ...effective, starred: effective.starred ?? existing.starred } : effective;
-    // Live interim rows always move to the end so streaming words append to
-    // the current speaker turn instead of sitting mid-history.
-    const utterances = !effective.final && effective.text.trim().length === 0
-      ? s.utterances.filter((x) => x.id !== effective.id)
-      : found
-        ? merged.final
-          ? s.utterances.map((x) => (x.id === effective.id ? merged : x))
-          : [...s.utterances.filter((x) => x.id !== effective.id), merged]
-        : [...s.utterances, merged];
+  const s = state;
+  const assignedSpeakerId: SpeakerId | null =
+    u.speakerId === null ? resolveHeldSpeaker(s) : u.speakerId;
+  const text =
+    s.settings.customVocabulary.trim().length > 0
+      ? applyVocabulary(u.text, s.settings.customVocabulary)
+      : u.text;
+  const effective: Utterance = { ...u, text, speakerId: assignedSpeakerId };
+  if (effective.speakerId && s.mutedSpeakerIds.includes(effective.speakerId)) {
+    return;
+  }
+  const speakers = effective.speakerId ? ensureSpeaker(s.speakers, effective.speakerId) : s.speakers;
+  const speakerAdded = speakers !== s.speakers;
+  const currentSpeakerId = effective.speakerId ?? s.currentSpeakerId;
+  const lastSpeechTimestamp = Date.now();
+  const crossTalkSpeakers = updateCrossTalk(speakers, effective.speakerId);
+  const found = s.utterances.some((x) => x.id === effective.id);
+  const existing = found ? s.utterances.find((x) => x.id === effective.id) : undefined;
+  const merged: Utterance = existing?.starred !== undefined ? { ...effective, starred: effective.starred ?? existing.starred } : effective;
+  const rawUtterances = !effective.final && effective.text.trim().length === 0
+    ? s.utterances.filter((x) => x.id !== effective.id)
+    : found
+      ? merged.final
+        ? s.utterances.map((x) => (x.id === effective.id ? merged : x))
+        : [...s.utterances.filter((x) => x.id !== effective.id), merged]
+      : [...s.utterances, merged];
+  const utterances = rawUtterances.length > MAX_UTTERANCES ? rawUtterances.slice(-MAX_UTTERANCES) : rawUtterances;
 
-    let flashActive = s.flashActive;
-    let latestSpeakerId = s.latestSpeakerId;
-    let lastAlertMatch = s.lastAlertMatch;
+  let flashActive = s.flashActive;
+  let latestSpeakerId = s.latestSpeakerId;
+  let lastAlertMatch = s.lastAlertMatch;
 
-    const matchedWord = findAlertMatch(effective.text, s.settings.alertWords);
-    const speakerChanged = effective.speakerId !== null && effective.speakerId !== s.latestSpeakerId;
-    if (effective.speakerId && speakerChanged) {
-      latestSpeakerId = effective.speakerId;
-      if (s.settings.speakerFlash && s.settings.flashMode !== "off") {
-        flashActive = true;
-        const dur = s.settings.flashIntensity === "subtle" ? 250 : s.settings.flashIntensity === "vivid" ? 600 : 400;
-        setTimeout(() => {
-          update((curr) => ({ ...curr, flashActive: false }));
-        }, dur);
-      }
-      if (!matchedWord && s.settings.hapticFeedback && typeof navigator !== "undefined" && "vibrate" in navigator) {
-        try {
-          navigator.vibrate([80, 40, 80]);
-        } catch {}
-      }
-    } else if (effective.speakerId) {
-      latestSpeakerId = effective.speakerId;
-    }
-
-    if (matchedWord) {
-      const speakerName =
-        (effective.speakerId ? speakers.find((sp) => sp.id === effective.speakerId)?.name : undefined) ?? "Unknown Speaker";
-      lastAlertMatch = { word: matchedWord, speakerName, timestamp: Date.now() };
+  const matchedWord = findAlertMatch(effective.text, s.settings.alertWords);
+  const speakerChanged = effective.speakerId !== null && effective.speakerId !== s.latestSpeakerId;
+  if (effective.speakerId && speakerChanged) {
+    latestSpeakerId = effective.speakerId;
+    if (s.settings.speakerFlash && s.settings.flashMode !== "off") {
       flashActive = true;
       const dur = s.settings.flashIntensity === "subtle" ? 250 : s.settings.flashIntensity === "vivid" ? 600 : 400;
       setTimeout(() => {
-        update((curr) => ({ ...curr, flashActive: false }));
+        updateTransient((curr) => ({ ...curr, flashActive: false }));
       }, dur);
-      if (s.settings.hapticFeedback && typeof navigator !== "undefined" && "vibrate" in navigator) {
-        try {
-          navigator.vibrate([160, 60, 160, 60, 240]);
-        } catch {}
-      }
     }
+    if (!matchedWord && s.settings.hapticFeedback && typeof navigator !== "undefined" && "vibrate" in navigator) {
+      try {
+        navigator.vibrate([80, 40, 80]);
+      } catch {}
+    }
+  } else if (effective.speakerId) {
+    latestSpeakerId = effective.speakerId;
+  }
 
-    return { ...s, speakers, utterances, latestSpeakerId, flashActive, lastAlertMatch, currentSpeakerId, lastSpeechTimestamp, crossTalkSpeakers };
-  });
+  if (matchedWord) {
+    const speakerName =
+      (effective.speakerId ? speakers.find((sp) => sp.id === effective.speakerId)?.name : undefined) ?? "Unknown Speaker";
+    lastAlertMatch = { word: matchedWord, speakerName, timestamp: Date.now() };
+    flashActive = true;
+    const dur = s.settings.flashIntensity === "subtle" ? 250 : s.settings.flashIntensity === "vivid" ? 600 : 400;
+    setTimeout(() => {
+      updateTransient((curr) => ({ ...curr, flashActive: false }));
+    }, dur);
+    if (s.settings.hapticFeedback && typeof navigator !== "undefined" && "vibrate" in navigator) {
+      try {
+        navigator.vibrate([160, 60, 160, 60, 240]);
+      } catch {}
+    }
+  }
+
+  if (crossTalkSpeakers.length >= 2) {
+    scheduleCrossTalkClear();
+  }
+
+  const nextState: StoreState = {
+    ...s,
+    speakers,
+    utterances,
+    latestSpeakerId,
+    flashActive,
+    lastAlertMatch,
+    currentSpeakerId,
+    lastSpeechTimestamp,
+    crossTalkSpeakers,
+  };
+  const shouldPersist = effective.final || speakerAdded || lastAlertMatch !== s.lastAlertMatch;
+  if (shouldPersist) {
+    update(() => nextState);
+  } else {
+    updateTransient(() => nextState);
+  }
 }
 
 export function setActiveManualSpeaker(id: SpeakerId | null): void {
@@ -542,7 +664,7 @@ export function assignLatestUtteranceSpeaker(speakerId: SpeakerId): void {
 }
 
 export function dismissAlert(): void {
-  update((s) => ({ ...s, lastAlertMatch: null }));
+  updateTransient((s) => ({ ...s, lastAlertMatch: null }));
 }
 
 export function toggleStarUtterance(id: string): void {
@@ -752,18 +874,30 @@ export function upsertSpeaker(sp: { id: SpeakerId; name: string; color?: string;
   });
 }
 
-export function regenerateRoomSecurity(): { roomCode: string; roomPin: string } {
+export function regenerateRoomSecurity(): { roomCode: string; roomPin: string; roomSecret: string } {
   const roomCode = generateRoomCode();
   const roomPin = generateRoomPin();
+  const roomSecret = generateRoomSecret();
   update((s) => ({
     ...s,
     settings: {
       ...s.settings,
       roomCode,
       roomPin,
+      roomSecret,
     },
   }));
-  return { roomCode, roomPin };
+  return { roomCode, roomPin, roomSecret };
+}
+
+export function setRoomSecret(roomSecret: string): void {
+  update((s) => ({
+    ...s,
+    settings: {
+      ...s.settings,
+      roomSecret,
+    },
+  }));
 }
 
 export function setRoomPin(pin: string): void {
@@ -808,7 +942,7 @@ export function setSpeakerPosition(id: SpeakerId, position: SeatingPosition): vo
 }
 
 export function updateAudioLevel(level: AudioLevel): void {
-  update((s) => {
+  updateTransient((s) => {
     if (s.activeManualSpeakerId === null && level.activeSpeakerId && level.activeSpeakerId !== s.currentSpeakerId) {
       return {
         ...s,
@@ -855,6 +989,10 @@ export function setApiKey(apiKey: string): void {
 
 export function setDeepgramKey(deepgramKey: string): void {
   update((s) => ({ ...s, settings: { ...s.settings, deepgramKey } }));
+}
+
+export function setSessionOnlyKeys(sessionOnlyKeys: boolean): void {
+  update((s) => ({ ...s, settings: { ...s.settings, sessionOnlyKeys } }));
 }
 
 export function setEngineChoice(engineChoice: EngineChoice): void {
@@ -970,16 +1108,42 @@ export function applyProfile(profileName: "dinner" | "classroom" | "lecture" | "
 }
 
 export function setStatus(status: EngineStatus): void {
-  update((s) => ({ ...s, status }));
+  updateTransient((s) => ({ ...s, status }));
 }
 
 export function setListening(listening: boolean): void {
-  update((s) => ({ ...s, listening }));
+  updateTransient((s) => ({ ...s, listening }));
 }
 
 export function clear(): void {
+  clearCrossTalkTimer();
   speakerActivity.clear();
   update((s) => ({ ...s, utterances: [], crossTalkSpeakers: [] }));
+}
+
+export function loadSession(speakers: Speaker[], utterances: Utterance[]): void {
+  clearCrossTalkTimer();
+  speakerActivity.clear();
+  const validSpeakers = Array.isArray(speakers)
+    ? speakers
+        .filter((sp) => sp && typeof sp.id === "string" && typeof sp.name === "string")
+        .map((sp) => ({ ...sp }))
+    : [];
+  const validUtterances = Array.isArray(utterances)
+    ? utterances
+        .filter((u) => u && u.final && typeof u.id === "string" && typeof u.text === "string")
+        .map((u) => ({ ...u }))
+    : [];
+  update((s) => ({
+    ...s,
+    speakers: validSpeakers,
+    utterances: validUtterances,
+    mutedSpeakerIds: [],
+    activeManualSpeakerId: null,
+    latestSpeakerId: validUtterances[validUtterances.length - 1]?.speakerId ?? null,
+    currentSpeakerId: validSpeakers[0]?.id ?? "s1",
+    crossTalkSpeakers: [],
+  }));
 }
 
 export function clearInterimUtterances(): void {
@@ -998,10 +1162,11 @@ export function setReadingRuler(readingRuler: boolean): void {
 }
 
 export function setRogerDisconnected(rogerDisconnected: boolean): void {
-  update((s) => ({ ...s, rogerDisconnected }));
+  updateTransient((s) => ({ ...s, rogerDisconnected }));
 }
 
 export function resetStore(): void {
+  clearCrossTalkTimer();
   speakerActivity.clear();
   state = {
     speakers: [...DEFAULT_SPEAKERS],
@@ -1011,6 +1176,7 @@ export function resetStore(): void {
       ...DEFAULT_SETTINGS,
       roomCode: generateRoomCode(),
       roomPin: generateRoomPin(),
+      roomSecret: generateRoomSecret(),
     },
     status: { state: "idle" },
     listening: false,

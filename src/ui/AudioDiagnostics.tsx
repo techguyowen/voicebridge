@@ -10,6 +10,7 @@ export function AudioDiagnostics(): React.JSX.Element {
   const [peakL, setPeakL] = useState(0);
   const [peakR, setPeakR] = useState(0);
   const [channelCount, setChannelCount] = useState<number | null>(null);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
@@ -30,6 +31,7 @@ export function AudioDiagnostics(): React.JSX.Element {
 
   const startTest = async () => {
     stopTest();
+    setErrorMessage(null);
     try {
       const AudioCtxClass =
         window.AudioContext ||
@@ -37,13 +39,14 @@ export function AudioDiagnostics(): React.JSX.Element {
       const ctx = new AudioCtxClass();
       audioCtxRef.current = ctx;
 
+      const deviceId = settings.deviceId && settings.deviceId !== "disabled" ? settings.deviceId : undefined;
       const constraints: MediaStreamConstraints = {
         audio: {
           channelCount: { ideal: 2, min: 1 },
           echoCancellation: false,
           noiseSuppression: false,
           autoGainControl: false,
-          ...(settings.deviceId ? { deviceId: { exact: settings.deviceId } } : {}),
+          ...(deviceId ? { deviceId: { exact: deviceId } } : {}),
         },
       };
 
@@ -105,7 +108,7 @@ export function AudioDiagnostics(): React.JSX.Element {
             cCtx.fillStyle = "rgba(0, 0, 0, 0.4)";
             cCtx.fillRect(0, 0, canvas.width, canvas.height);
             cCtx.lineWidth = 3;
-            cCtx.strokeStyle = "#ffd400";
+            cCtx.strokeStyle = "#4fc3f7";
             cCtx.beginPath();
 
             const sliceWidth = canvas.width / waveBuf.length;
@@ -126,7 +129,7 @@ export function AudioDiagnostics(): React.JSX.Element {
 
       updateMeters();
     } catch (err) {
-      alert("Microphone error: " + (err instanceof Error ? err.message : String(err)));
+      setErrorMessage("Microphone error: " + (err instanceof Error ? err.message : String(err)));
       stopTest();
     }
   };
@@ -166,7 +169,7 @@ export function AudioDiagnostics(): React.JSX.Element {
         <label htmlFor="audio-device-select">Select Microphone Device:</label>
         <select
           id="audio-device-select"
-          value={settings.deviceId}
+          value={settings.deviceId === "disabled" ? "" : settings.deviceId}
           onChange={(e) => {
             setDeviceId(e.target.value);
             if (active) void startTest();
@@ -179,7 +182,16 @@ export function AudioDiagnostics(): React.JSX.Element {
             </option>
           ))}
         </select>
+        {settings.deviceId === "disabled" && (
+          <p className="diag-hint">Local mic is disabled for live captions — testing default microphone.</p>
+        )}
       </div>
+
+      {errorMessage && (
+        <div role="alert" className="diag-error">
+          {errorMessage}
+        </div>
+      )}
 
       <div className="diag-options">
         <label className="checkbox-label">
@@ -220,7 +232,7 @@ export function AudioDiagnostics(): React.JSX.Element {
                 className="meter-bar"
                 style={{
                   width: `${levelL}%`,
-                  backgroundColor: levelL > 80 ? "#ff5252" : levelL > 10 ? "#ffd400" : "#555",
+                  backgroundColor: levelL > 80 ? "#ff5252" : levelL > 10 ? "#4fc3f7" : "#555",
                 }}
               />
               <div className="meter-peak" style={{ left: `${peakL}%` }} />
@@ -235,7 +247,7 @@ export function AudioDiagnostics(): React.JSX.Element {
                 className="meter-bar"
                 style={{
                   width: `${levelR}%`,
-                  backgroundColor: levelR > 80 ? "#ff5252" : levelR > 10 ? "#4fc3f7" : "#555",
+                  backgroundColor: levelR > 80 ? "#ff5252" : levelR > 10 ? "#a5d6a7" : "#555",
                 }}
               />
               <div className="meter-peak" style={{ left: `${peakR}%` }} />

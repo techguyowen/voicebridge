@@ -1,6 +1,13 @@
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
 import type { Speaker, Utterance } from "../types";
-import { formatTranscript, copyToClipboard, copyNotesToClipboard } from "./export";
+import {
+  formatTranscript,
+  formatTranscriptWithCues,
+  toHtml,
+  toMarkdown,
+  copyToClipboard,
+  copyNotesToClipboard,
+} from "./export";
 
 const SPEAKERS: Speaker[] = [
   { id: "s1", name: "Alex", color: "#ffd400" },
@@ -152,5 +159,56 @@ describe("copyToClipboard and copyNotesToClipboard", () => {
     expect(writeTextMock).toHaveBeenCalledWith(
       "Alex: Key equation: a^2 + b^2 = c^2\n\nSam: Exam on Friday"
     );
+  });
+
+  it("copyNotesToClipboard appends classroom cues only when cues exist and not starredOnly", async () => {
+    const writeTextMock = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText: writeTextMock },
+      configurable: true,
+      writable: true,
+    });
+
+    const utts = [
+      utter("u1", "Open to page 42.", "s1", true),
+      utter("u2", "Good job everyone.", "s2", false),
+    ];
+
+    await copyNotesToClipboard(utts, SPEAKERS, false);
+    const copied = writeTextMock.mock.calls[0]?.[0] as string;
+    expect(copied).toContain("📌 Classroom Cues");
+    expect(copied).toContain("Page 42");
+    expect(copied).toContain(formatTranscript(utts, SPEAKERS));
+    expect(copied).toBe(formatTranscriptWithCues(utts, SPEAKERS));
+  });
+});
+
+describe("Classroom Cues export sections", () => {
+  it("includes Classroom Cues in toMarkdown and toHtml when cues exist", () => {
+    const utts = [
+      utter("u1", "Turn to page 14 for the quiz.", "s1", true),
+      utter("u2", "Nice work <class>.", "s2", false),
+    ];
+
+    const md = toMarkdown(utts, SPEAKERS);
+    expect(md).toContain("## ★ Starred Highlights");
+    expect(md).toContain("## 📌 Classroom Cues");
+    expect(md).toContain("Page 14");
+    expect(md).toContain("Quiz");
+    expect(md.indexOf("## ★ Starred Highlights")).toBeLessThan(md.indexOf("## 📌 Classroom Cues"));
+    expect(md.indexOf("## 📌 Classroom Cues")).toBeLessThan(md.indexOf("## Full Transcript"));
+
+    const html = toHtml(utts, SPEAKERS);
+    expect(html).toContain("<h2>★ Starred Highlights</h2>");
+    expect(html).toContain("<h2>📌 Classroom Cues</h2>");
+    expect(html).toContain("Page 14");
+    expect(html).toContain("&lt;class&gt;");
+    expect(html.indexOf("<h2>📌 Classroom Cues</h2>")).toBeLessThan(html.indexOf("<h2>Full Transcript</h2>"));
+  });
+
+  it("omits Classroom Cues section when no cues are present", () => {
+    const utts = [utter("u1", "Hello everyone", "s1", false)];
+    expect(toMarkdown(utts, SPEAKERS)).toBe("Alex: Hello everyone");
+    expect(toHtml(utts, SPEAKERS)).not.toContain("Classroom Cues");
   });
 });

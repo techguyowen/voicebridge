@@ -3,6 +3,7 @@ import {
   addSpeaker,
   applyProfile,
   clear,
+  loadSession,
   regenerateRoomSecurity,
   removeDevice,
   renameSpeaker,
@@ -12,6 +13,7 @@ import {
   setCustomColors,
   setCustomVocabulary,
   setDeepgramKey,
+  setSessionOnlyKeys,
   setDeviceId,
   setEngineChoice,
   setFinalOnlyMode,
@@ -56,6 +58,7 @@ import {
   type Theme,
   type WordSpacing,
 } from "./store";
+import { deleteSession, listSessions, saveSession, type SavedSession } from "./sessionArchive";
 
 const THEMES: Array<{ id: Theme; label: string; desc: string }> = [
   { id: "yellow-on-black", label: "Yellow on Black", desc: "Highest contrast for macular/retinal low vision" },
@@ -268,14 +271,29 @@ export function SettingsDrawer({
   onOpenTutorial?: () => void;
   onOpenTodGuide?: () => void;
 }): React.JSX.Element {
-  const { settings, speakers, mutedSpeakerIds } = useStore();
+  const { settings, speakers, utterances, mutedSpeakerIds } = useStore();
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab ?? "presets");
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
+  const [sessionName, setSessionName] = useState("");
+  const [savedSessions, setSavedSessions] = useState<SavedSession[]>([]);
+  const [sessionError, setSessionError] = useState<string | null>(null);
 
   // Custom theme colors state
   const [customBg, setCustomBg] = useState(settings.customColors?.bg ?? "#000000");
-  const [customFg, setCustomFg] = useState(settings.customColors?.fg ?? "#ffd400");
-  const [customBorder, setCustomBorder] = useState(settings.customColors?.border ?? "#ffd400");
+  const [customFg, setCustomFg] = useState(settings.customColors?.fg ?? "#4fc3f7");
+  const [customBorder, setCustomBorder] = useState(settings.customColors?.border ?? "#4fc3f7");
+  const [confirmingClear, setConfirmingClear] = useState(false);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent): void => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [onClose]);
 
   useEffect(() => {
     if (initialTab) setActiveTab(initialTab);
@@ -312,8 +330,56 @@ export function SettingsDrawer({
     void getDevices();
   }, []);
 
-  const onClear = (): void => {
-    if (window.confirm("Clear all recorded transcript text for this session?")) clear();
+  const onConfirmClear = (): void => {
+    clear();
+    setConfirmingClear(false);
+  };
+
+  useEffect(() => {
+    if (activeTab !== "presets") return;
+    let cancelled = false;
+    void listSessions()
+      .then((list) => {
+        if (!cancelled) setSavedSessions(list);
+      })
+      .catch(() => {
+        if (!cancelled) setSessionError("Could not load saved sessions.");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTab]);
+
+  const handleSaveSession = async (): Promise<void> => {
+    setSessionError(null);
+    try {
+      const finalUtterances = utterances.filter((u) => u.final);
+      const defaultName = `${new Date().toLocaleString()} (${settings.mode})`;
+      await saveSession(sessionName.trim() || defaultName, {
+        mode: settings.mode,
+        speakers,
+        utterances: finalUtterances,
+      });
+      setSessionName("");
+      setSavedSessions(await listSessions());
+    } catch {
+      setSessionError("Could not save session.");
+    }
+  };
+
+  const handleRestoreSession = (session: SavedSession): void => {
+    loadSession(session.speakers, session.utterances);
+    onClose();
+  };
+
+  const handleDeleteSession = async (id: string): Promise<void> => {
+    setSessionError(null);
+    try {
+      await deleteSession(id);
+      setSavedSessions((prev) => prev.filter((item) => item.id !== id));
+    } catch {
+      setSessionError("Could not delete session.");
+    }
   };
 
   return (
@@ -436,6 +502,63 @@ export function SettingsDrawer({
                   <div className="profile-desc">64px Giant Font • Bionic Reading • Heavy Black Weight • 2.0x Spacing</div>
                 </button>
               </div>
+            </fieldset>
+
+            <fieldset>
+              <legend>📚 Saved Sessions</legend>
+              <div className="session-save-row">
+                <input
+                  type="text"
+                  value={sessionName}
+                  onChange={(e) => setSessionName(e.target.value)}
+                  placeholder="Session name (optional)"
+                  aria-label="Session name"
+                />
+                <button type="button" className="key-action-btn" onClick={() => void handleSaveSession()}>
+                  Save Current Session
+                </button>
+              </div>
+              {sessionError && (
+                <div className="key-test-result failure" role="status">
+                  {sessionError}
+                </div>
+              )}
+              {savedSessions.length === 0 ? (
+                <p style={{ margin: "8px 0 0", color: "var(--muted)", fontSize: "15px" }}>
+                  No saved sessions yet.
+                </p>
+              ) : (
+                <ul className="saved-sessions-list">
+                  {savedSessions.map((session) => (
+                    <li key={session.id} className="saved-session-row">
+                      <div className="saved-session-meta">
+                        <strong>{session.name}</strong>
+                        <span className="saved-session-sub">
+                          {new Date(session.savedAt).toLocaleString()} • {session.utterances.length} lines
+                        </span>
+                      </div>
+                      <div className="saved-session-actions">
+                        <button
+                          type="button"
+                          className="key-action-btn"
+                          onClick={() => handleRestoreSession(session)}
+                          aria-label={`Restore ${session.name}`}
+                        >
+                          Restore
+                        </button>
+                        <button
+                          type="button"
+                          className="key-action-btn"
+                          onClick={() => void handleDeleteSession(session.id)}
+                          aria-label={`Delete ${session.name}`}
+                        >
+                          ✕
+                        </button>
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              )}
             </fieldset>
 
             <div className="settings-card">
@@ -607,7 +730,7 @@ export function SettingsDrawer({
             {/* Live Caption Reading Preview */}
             <div className="theme-preview-box">
               <div className="theme-preview-label">Live Display Preview</div>
-              <div className="theme-preview-text" style={{ fontFamily: "var(--font-family)", fontSize: "28px" }}>
+              <div className="theme-preview-text" style={{ fontFamily: "var(--app-font, inherit)", fontSize: "28px" }}>
                 Photosynthesis converts water and carbon dioxide into glucose and oxygen.
               </div>
             </div>
@@ -746,6 +869,16 @@ export function SettingsDrawer({
                 helpText="Get a key at the Deepgram console →"
                 testRequest={testDeepgram}
               />
+              <label className="checkbox-row" style={{ display: "flex", alignItems: "center", gap: "10px", marginTop: "8px" }}>
+                <input
+                  type="checkbox"
+                  checked={settings.sessionOnlyKeys}
+                  onChange={(e) => setSessionOnlyKeys(e.target.checked)}
+                />
+                <span>
+                  <strong>Session-Only API Keys (Shared Devices):</strong> Keep keys out of localStorage and clear when this tab closes
+                </span>
+              </label>
               <p className="key-privacy-note">
                 🔒 Private by design: keys are stored 100% locally in this device&apos;s
                 browser (localStorage) and are only ever sent directly to Google or
@@ -1199,9 +1332,20 @@ export function SettingsDrawer({
           </div>
         )}
 
-        <button type="button" className="danger" onClick={onClear} style={{ marginTop: "auto" }}>
-          🗑 Clear Transcript History
-        </button>
+        {confirmingClear ? (
+          <div style={{ marginTop: "auto", display: "flex", gap: "8px", flexWrap: "wrap" }}>
+            <button type="button" className="danger" onClick={onConfirmClear} style={{ flex: 1 }}>
+              ⚠ Confirm Clear Transcript?
+            </button>
+            <button type="button" onClick={() => setConfirmingClear(false)}>
+              Cancel
+            </button>
+          </div>
+        ) : (
+          <button type="button" className="danger" onClick={() => setConfirmingClear(true)} style={{ marginTop: "auto" }}>
+            🗑 Clear Transcript History
+          </button>
+        )}
       </aside>
     </div>
   );

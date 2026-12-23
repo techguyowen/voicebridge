@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { getHostSync } from "../engines/multiDeviceSync";
 
 export type PingSignalKind = "repeat" | "slow-down" | "hold-on" | "chime-in";
@@ -48,6 +48,22 @@ export function QuickReplyBar({
   const [bannerText, setBannerText] = useState<string | null>(null);
   const [collapsed, setCollapsed] = useState(false);
   const [signalStatus, setSignalStatus] = useState<string | null>(null);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent): void => {
+      if (e.key !== "Escape") return;
+      if (bannerText) {
+        e.preventDefault();
+        e.stopPropagation();
+        setBannerText(null);
+      } else if (inSheet && onClose) {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [bannerText, inSheet, onClose]);
 
   const activeText = customText.trim() ? customText : selected;
 

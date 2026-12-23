@@ -404,4 +404,67 @@ describe("MultiDeviceSync", () => {
 
     sync.destroy();
   });
+
+  it("uses secret-scoped opaque topic and v2 E2EE round-trip over relay", async () => {
+    const { encryptPayload } = await import("../syncCrypto");
+    const secret = "S3cr3tK3yForZeroKnowledge";
+    const sync = new MultiDeviceSync("TABLE-SEC9", { isHost: true, pin: "4321", secret });
+    const topic = sync.getTopic();
+
+    expect(topic).toMatch(/^vb-[0-9a-f]{32}$/);
+    expect(topic.toLowerCase()).not.toContain("tablesec9");
+    expect(topic).not.toContain("4321");
+    expect(topic).not.toContain(secret);
+
+    const publishedUrls: string[] = [];
+    const publishedBodies: string[] = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = vi.fn().mockImplementation(async (url: string, init?: RequestInit) => {
+      publishedUrls.push(url);
+      if (typeof init?.body === "string") publishedBodies.push(init.body);
+      return { ok: true, status: 200 } as Response;
+    });
+
+    const received: SyncMessage[] = [];
+    sync.onMessage((m) => received.push(m));
+
+    try {
+      const ws = (sync as any).ws;
+      if (ws) {
+        Object.defineProperty(ws, "readyState", { value: WebSocket.OPEN, configurable: true });
+      }
+      sync.send({ type: "join", senderId: "phone-abc", senderName: "Sam", pin: "4321" });
+      await vi.waitFor(() => {
+        expect(publishedBodies).toHaveLength(1);
+      });
+
+      expect(publishedUrls[0]).toBe(`https://ntfy.sh/${topic}`);
+      expect(publishedBodies[0]?.startsWith(E2EE_PREFIX)).toBe(true);
+      expect(await decryptPayload(publishedBodies[0]!, "TABLE-SEC9", "4321", secret)).toContain("phone-abc");
+      expect(await decryptPayload(publishedBodies[0]!, "TABLE-SEC9", "4321")).toBeNull();
+      expect(await decryptPayload(publishedBodies[0]!, "TABLE-SEC9", "4321", "WrongSecret1234567890")).toBeNull();
+
+      const incoming: SyncMessage & { _senderId: string } = {
+        type: "utterance",
+        room: "TABLE-SEC9",
+        senderId: "phone-xyz",
+        senderName: "Dana",
+        pin: "4321",
+        _senderId: "other-client-sec",
+        utterance: { id: "sec-u1", text: "Opaque hello", startMs: 1, endMs: 2, speakerId: "phone-xyz", final: true },
+      };
+      const goodCipher = await encryptPayload(JSON.stringify(incoming), "TABLE-SEC9", "4321", secret);
+      const badCipher = await encryptPayload(JSON.stringify({ ...incoming, utterance: { ...incoming.utterance!, id: "sec-u2" } }), "TABLE-SEC9", "4321", "WrongSecret1234567890");
+
+      await ws.onmessage(new MessageEvent("message", { data: JSON.stringify({ event: "message", topic, message: goodCipher }) }));
+      await ws.onmessage(new MessageEvent("message", { data: JSON.stringify({ event: "message", topic, message: badCipher }) }));
+
+      expect(received).toHaveLength(1);
+      expect(received[0]?.senderId).toBe("phone-xyz");
+      expect(received[0]?.utterance?.text).toBe("Opaque hello");
+    } finally {
+      globalThis.fetch = origFetch;
+      sync.destroy();
+    }
+  });
 });

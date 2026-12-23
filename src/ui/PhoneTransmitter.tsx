@@ -1,8 +1,21 @@
 import { useEffect, useRef, useState } from "react";
 import { MultiDeviceSync } from "../engines/multiDeviceSync";
 import type { SeatingPosition } from "../types";
+import { useWakeLock } from "./wakeLock";
 
 export type MicMode = "latch" | "ptt" | "temp-mute";
+
+const LANGUAGE_OPTIONS = [
+  { value: "en-US", label: "English (US)" },
+  { value: "en-GB", label: "English (UK)" },
+  { value: "en-CA", label: "English (Canada)" },
+  { value: "es-ES", label: "Español (ES)" },
+  { value: "fr-FR", label: "Français (FR)" },
+  { value: "de-DE", label: "Deutsch (DE)" },
+  { value: "pt-BR", label: "Português (BR)" },
+  { value: "zh-CN", label: "中文 (简体)" },
+  { value: "ja-JP", label: "日本語" },
+] as const;
 
 function getStored(key: string, fallback: string): string {
   try {
@@ -21,24 +34,63 @@ function setStored(key: string, value: string): void {
   } catch {}
 }
 
+function readUrlParam(key: string): string {
+  if (typeof window === "undefined") return "";
+  const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ""));
+  const searchParams = new URLSearchParams(window.location.search);
+  return hashParams.get(key) || searchParams.get(key) || "";
+}
+
+function getOrCreateDeviceId(): string {
+  const existing = getStored("alt.phone.deviceId", "");
+  if (existing) return existing;
+  let id = "";
+  try {
+    if (typeof globalThis.crypto?.randomUUID === "function") {
+      id = `phone-${globalThis.crypto.randomUUID()}`;
+    } else if (typeof globalThis.crypto?.getRandomValues === "function") {
+      const arr = globalThis.crypto.getRandomValues(new Uint8Array(12));
+      id = `phone-${Array.from(arr, (b) => b.toString(16).padStart(2, "0")).join("")}`;
+    }
+  } catch {}
+  if (!id) {
+    id = `phone-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  }
+  setStored("alt.phone.deviceId", id);
+  return id;
+}
+
 export function PhoneTransmitter(): React.JSX.Element {
-  const urlSearch =
-    typeof window !== "undefined"
-      ? window.location.hash
-        ? window.location.hash.replace(/^#/, "")
-        : window.location.search
-      : "";
-  const urlParams = new URLSearchParams(urlSearch);
-  const room = urlParams.get("room") || getStored("alt.phone.room", "TABLE-101");
-  const [pin, setPin] = useState(() => urlParams.get("pin") || getStored("alt.phone.pin", ""));
+  const [deviceId] = useState<string>(getOrCreateDeviceId);
+  const [room, setRoom] = useState(() => readUrlParam("room") || getStored("alt.phone.room", ""));
+  const [pin, setPin] = useState(() => readUrlParam("pin") || getStored("alt.phone.pin", ""));
+  const [secret] = useState(() => readUrlParam("k") || getStored("alt.phone.secret", ""));
+  const [language, setLanguage] = useState(() => getStored("alt.phone.lang", "en-US"));
 
   useEffect(() => {
+    const urlRoom = readUrlParam("room");
+    const urlPin = readUrlParam("pin");
+    const urlSecret = readUrlParam("k");
+    if (urlRoom) setStored("alt.phone.room", urlRoom);
+    if (urlPin) setStored("alt.phone.pin", urlPin);
+    if (urlSecret) setStored("alt.phone.secret", urlSecret);
     try {
-      if (typeof window !== "undefined" && window.location.hash.includes("pin=")) {
-        window.history.replaceState(null, "", `${window.location.pathname}#role=mic&room=${encodeURIComponent(room)}`);
+      if (
+        typeof window !== "undefined" &&
+        (window.location.hash.includes("pin=") ||
+          window.location.hash.includes("k=") ||
+          window.location.search.includes("pin=") ||
+          window.location.search.includes("k="))
+      ) {
+        const activeRoom = urlRoom || room;
+        window.history.replaceState(
+          null,
+          "",
+          `${window.location.pathname}#role=mic&room=${encodeURIComponent(activeRoom)}`
+        );
       }
     } catch {}
-  }, [room]);
+  }, []);
   const [name, setName] = useState(() => getStored("alt.phone.name", "Family Member"));
   const [color, setColor] = useState(() => getStored("alt.phone.color", "#4fc3f7"));
   const [position, setPosition] = useState<SeatingPosition>(() => {
@@ -66,13 +118,19 @@ export function PhoneTransmitter(): React.JSX.Element {
 
   const syncRef = useRef<MultiDeviceSync | null>(null);
   const recRef = useRef<any>(null);
+  const roomInputRef = useRef<HTMLInputElement | null>(null);
+  const pinInputRef = useRef<HTMLInputElement | null>(null);
   const isTransmittingRef = useRef(isTransmitting);
   const pinRef = useRef(pin);
   const micModeRef = useRef(micMode);
   const micActiveRef = useRef(micActive);
   const nameRef = useRef(name);
+  const colorRef = useRef(color);
   const positionRef = useRef(position);
   const isHostMutedRef = useRef(isHostMuted);
+  const mountedRef = useRef(false);
+
+  useWakeLock(micActive);
 
   // Turn management: Maintain a single stable ID for active speaking turn
   const currentTurnIdRef = useRef<string | null>(null);
@@ -135,6 +193,10 @@ export function PhoneTransmitter(): React.JSX.Element {
   }, [name]);
 
   useEffect(() => {
+    colorRef.current = color;
+  }, [color]);
+
+  useEffect(() => {
     isHostMutedRef.current = isHostMuted;
   }, [isHostMuted]);
 
@@ -147,13 +209,13 @@ export function PhoneTransmitter(): React.JSX.Element {
     if (currentTurnIdRef.current && lastSpokenTextRef.current) {
       const turnId = currentTurnIdRef.current;
       const text = lastSpokenTextRef.current;
-      const senderId = name.toLowerCase().replace(/\s+/g, "_") || "family_member";
       const now = Date.now();
 
       syncRef.current?.send({
         type: "utterance",
-        senderName: name,
-        senderColor: color,
+        senderId: deviceId,
+        senderName: nameRef.current,
+        senderColor: colorRef.current,
         senderPosition: positionRef.current,
         pin: pinRef.current,
         utterance: {
@@ -161,7 +223,7 @@ export function PhoneTransmitter(): React.JSX.Element {
           text,
           startMs: turnStartMsRef.current,
           endMs: now,
-          speakerId: senderId,
+          speakerId: deviceId,
           final: true,
         },
       });
@@ -184,10 +246,16 @@ export function PhoneTransmitter(): React.JSX.Element {
     }
   }, [micMode, micActive]);
 
-  // Multi-device sync over WebSocket relay via ntfy.sh (and BroadcastChannel fallback)
   useEffect(() => {
-    const activePin = pinRef.current.trim();
-    const sync = new MultiDeviceSync(room, { isHost: false, pin: activePin });
+    const trimmedRoom = room.trim();
+    if (!trimmedRoom) {
+      syncRef.current = null;
+      setConnectionStatus("Waiting for Room Code...");
+      return;
+    }
+
+    const activePin = pin.trim();
+    const sync = new MultiDeviceSync(trimmedRoom, { isHost: false, pin: activePin, secret });
     syncRef.current = sync;
 
     sync.onStatus((status) => {
@@ -195,12 +263,12 @@ export function PhoneTransmitter(): React.JSX.Element {
     });
 
     sync.onMessage((msg) => {
-      const curName = nameRef.current;
-      const speakerId = curName.toLowerCase().replace(/\s+/g, "_") || "family_member";
-      const isTarget =
-        msg.targetId === speakerId ||
-        msg.targetId === curName ||
-        msg.targetId === "all";
+      const expectedPin = pinRef.current.trim().toLowerCase();
+      if (expectedPin && (msg.pin || "").trim().toLowerCase() !== expectedPin) {
+        return;
+      }
+
+      const isTarget = msg.targetId === deviceId || msg.targetId === "all";
 
       if (msg.type === "signal") {
         if (typeof navigator !== "undefined" && "vibrate" in navigator) {
@@ -233,8 +301,9 @@ export function PhoneTransmitter(): React.JSX.Element {
 
     sync.send({
       type: "join",
-      senderName: name,
-      senderColor: color,
+      senderId: deviceId,
+      senderName: nameRef.current,
+      senderColor: colorRef.current,
       senderPosition: positionRef.current,
       pin: activePin,
     });
@@ -243,13 +312,32 @@ export function PhoneTransmitter(): React.JSX.Element {
       finalizeActiveTurn();
       sync.send({
         type: "leave",
-        senderName: name,
+        senderId: deviceId,
+        senderName: nameRef.current,
         senderPosition: positionRef.current,
         pin: activePin,
       });
       sync.destroy();
     };
-  }, [room, name, color, pin]);
+  }, [room, pin, secret]);
+
+  useEffect(() => {
+    if (!mountedRef.current) {
+      mountedRef.current = true;
+      return;
+    }
+    const timer = setTimeout(() => {
+      syncRef.current?.send({
+        type: "join",
+        senderId: deviceId,
+        senderName: nameRef.current,
+        senderColor: colorRef.current,
+        senderPosition: positionRef.current,
+        pin: pinRef.current.trim(),
+      });
+    }, 400);
+    return () => clearTimeout(timer);
+  }, [name, color, deviceId]);
 
   // Auto-clear an incoming tablet signal after 8s
   useEffect(() => {
@@ -267,17 +355,16 @@ export function PhoneTransmitter(): React.JSX.Element {
   };
 
   const ensurePin = (): string | null => {
-    let currentPin = pin.trim();
+    if (!room.trim()) {
+      setErrorMessage("Room Code is required. Scan the QR code on the host tablet or enter it below.");
+      roomInputRef.current?.focus();
+      return null;
+    }
+    const currentPin = pin.trim();
     if (!currentPin) {
-      const entered = window.prompt("Enter the 4-digit Room PIN shown on the main display:");
-      if (!entered || !entered.trim()) {
-        setErrorMessage("Room PIN is required to connect to the table display.");
-        return null;
-      }
-      currentPin = entered.trim();
-      setPin(currentPin);
-      pinRef.current = currentPin;
-      setStored("alt.phone.pin", currentPin);
+      setErrorMessage("Room PIN is required to connect to the table display. Enter the 4-digit PIN below.");
+      pinInputRef.current?.focus();
+      return null;
     }
     setErrorMessage("");
     return currentPin;
@@ -290,7 +377,7 @@ export function PhoneTransmitter(): React.JSX.Element {
 
     const SpeechRecClass = window.SpeechRecognition || (window as any).webkitSpeechRecognition;
     if (!SpeechRecClass) {
-      alert("Speech recognition is not supported in this mobile browser. Please use Chrome or Safari.");
+      setErrorMessage("Speech recognition is not supported in this mobile browser. Please use Chrome or Safari.");
       return;
     }
 
@@ -298,7 +385,7 @@ export function PhoneTransmitter(): React.JSX.Element {
       const rec = new SpeechRecClass();
       rec.continuous = true;
       rec.interimResults = true;
-      rec.lang = "en-US";
+      rec.lang = language;
 
       rec.onstart = () => {
         setMicActive(true);
@@ -365,10 +452,9 @@ export function PhoneTransmitter(): React.JSX.Element {
             setAudioLevel(Math.min(90, 65 + Math.min(25, text.length)));
             startVuDecay();
 
-            const senderId = name.toLowerCase().replace(/\s+/g, "_") || "family_member";
             if (!currentTurnIdRef.current) {
               turnStartMsRef.current = Date.now();
-              currentTurnIdRef.current = `phone-${senderId}-${turnStartMsRef.current}`;
+              currentTurnIdRef.current = `phone-${deviceId}-${turnStartMsRef.current}`;
             }
             const turnId = currentTurnIdRef.current;
             const now = Date.now();
@@ -376,8 +462,9 @@ export function PhoneTransmitter(): React.JSX.Element {
 
             syncRef.current?.send({
               type: "utterance",
-              senderName: name,
-              senderColor: color,
+              senderId: deviceId,
+              senderName: nameRef.current,
+              senderColor: colorRef.current,
               senderPosition: positionRef.current,
               pin: pinRef.current,
               utterance: {
@@ -385,7 +472,7 @@ export function PhoneTransmitter(): React.JSX.Element {
                 text,
                 startMs: turnStartMsRef.current,
                 endMs: now,
-                speakerId: senderId,
+                speakerId: deviceId,
                 final: isFinal,
               },
             });
@@ -422,7 +509,7 @@ export function PhoneTransmitter(): React.JSX.Element {
       recRef.current = rec;
       setMicActive(true);
     } catch (err) {
-      alert("Microphone error: " + (err instanceof Error ? err.message : String(err)));
+      setErrorMessage("Microphone error: " + (err instanceof Error ? err.message : String(err)));
     }
   };
 
@@ -451,8 +538,9 @@ export function PhoneTransmitter(): React.JSX.Element {
     vibrate(30);
     syncRef.current?.send({
       type: "join",
+      senderId: deviceId,
       senderName: nameRef.current,
-      senderColor: color,
+      senderColor: colorRef.current,
       senderPosition: newPos,
       pin: pinRef.current.trim(),
     });
@@ -463,8 +551,9 @@ export function PhoneTransmitter(): React.JSX.Element {
     setIsHostMuted(false);
     syncRef.current?.send({
       type: "join",
-      senderName: name,
-      senderColor: color,
+      senderId: deviceId,
+      senderName: nameRef.current,
+      senderColor: colorRef.current,
       senderPosition: positionRef.current,
       pin: pinRef.current.trim(),
     });
@@ -537,10 +626,20 @@ export function PhoneTransmitter(): React.JSX.Element {
     setStored("alt.phone.color", newColor);
   };
 
+  const handleRoomChange = (newRoom: string) => {
+    setRoom(newRoom);
+    setStored("alt.phone.room", newRoom);
+  };
+
   const handlePinChange = (newPin: string) => {
     setPin(newPin);
     pinRef.current = newPin;
     setStored("alt.phone.pin", newPin);
+  };
+
+  const handleLanguageChange = (newLang: string) => {
+    setLanguage(newLang);
+    setStored("alt.phone.lang", newLang);
   };
 
   return (
@@ -548,13 +647,32 @@ export function PhoneTransmitter(): React.JSX.Element {
       <header className="phone-head" style={{ borderBottom: "1px solid var(--border, #333)", paddingBottom: "12px", marginBottom: "16px" }}>
         <h1 style={{ fontSize: "26px", margin: "0 0 6px 0" }}>Table Microphone</h1>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "8px", fontSize: "16px", color: "var(--muted, #aaa)" }}>
-          <div>Room: <strong style={{ color: "var(--fg, #fff)" }}>{room}</strong></div>
+          <div>Room: <strong style={{ color: "var(--fg, #fff)" }}>{room || "(not set)"}</strong></div>
           <div>PIN: <strong style={{ color: "var(--fg, #fff)", fontFamily: "monospace" }}>{pin || "(none)"}</strong></div>
         </div>
         <div style={{ marginTop: "6px", fontSize: "14px", color: connectionStatus.includes("Connected") ? "#4caf50" : "#ff9800" }}>
           ● {connectionStatus}
         </div>
       </header>
+
+      {!room.trim() && (
+        <div
+          role="status"
+          style={{
+            background: "#1a237e",
+            color: "#ffffff",
+            padding: "14px 16px",
+            borderRadius: "12px",
+            marginBottom: "16px",
+            textAlign: "center",
+            fontWeight: "bold",
+            fontSize: "16px",
+            border: "1px solid #5c6bc0",
+          }}
+        >
+          Scan QR code on the host tablet to join, or enter the Room Code and PIN below.
+        </div>
+      )}
 
       {/* Tablet signal banner (two-way table signals) */}
       {incomingSignal && (
@@ -899,7 +1017,20 @@ export function PhoneTransmitter(): React.JSX.Element {
         )}
 
         {errorMessage && (
-          <p style={{ marginTop: "12px", fontSize: "16px", color: "#ff5252" }}>⚠️ {errorMessage}</p>
+          <p
+            role="alert"
+            style={{
+              marginTop: "12px",
+              padding: "12px 14px",
+              borderRadius: "10px",
+              background: "#b71c1c",
+              color: "#ffffff",
+              fontSize: "16px",
+              fontWeight: "bold",
+            }}
+          >
+            ⚠️ {errorMessage}
+          </p>
         )}
       </div>
 
@@ -947,8 +1078,36 @@ export function PhoneTransmitter(): React.JSX.Element {
         </label>
 
         <label style={{ fontSize: "16px", fontWeight: "bold", display: "flex", flexDirection: "column", gap: "6px" }}>
+          Speech Language:
+          <select
+            value={language}
+            onChange={(e) => handleLanguageChange(e.target.value)}
+            style={{ fontSize: "18px", padding: "8px", borderRadius: "6px", border: "1px solid #555", background: "#222", color: "#fff" }}
+          >
+            {LANGUAGE_OPTIONS.map((opt) => (
+              <option key={opt.value} value={opt.value}>
+                {opt.label}
+              </option>
+            ))}
+          </select>
+        </label>
+
+        <label style={{ fontSize: "16px", fontWeight: "bold", display: "flex", flexDirection: "column", gap: "6px" }}>
+          Room Code:
+          <input
+            ref={roomInputRef}
+            type="text"
+            value={room}
+            placeholder="e.g. TABLE-H7K2M9"
+            onChange={(e) => handleRoomChange(e.target.value)}
+            style={{ fontSize: "18px", padding: "8px", borderRadius: "6px", border: "1px solid #555", background: "#222", color: "#fff", fontFamily: "monospace" }}
+          />
+        </label>
+
+        <label style={{ fontSize: "16px", fontWeight: "bold", display: "flex", flexDirection: "column", gap: "6px" }}>
           Room PIN (Passcode):
           <input
+            ref={pinInputRef}
             type="text"
             value={pin}
             maxLength={6}
@@ -960,7 +1119,7 @@ export function PhoneTransmitter(): React.JSX.Element {
       </div>
 
       <footer style={{ marginTop: "32px", textAlign: "center", fontSize: "15px", color: "var(--muted, #aaa)" }}>
-        <a href="/" style={{ color: "var(--fg, #fff)", textDecoration: "underline" }}>
+        <a href="./" style={{ color: "var(--fg, #fff)", textDecoration: "underline" }}>
           Open Host Screen (iPad / Desktop)
         </a>
       </footer>
